@@ -1,0 +1,16 @@
+[env]
+PATH = "/opt/homebrew/opt/llvm@20/bin:{env:PATH}"
+LLVM_SYS_200_PREFIX = "/opt/homebrew/opt/llvm@20"
+LDFLAGS = "-L/opt/homebrew/opt/llvm@20/lib"
+CPPFLAGS = "-I/opt/homebrew/opt/llvm@20/include"
+
+[build]
+rustflags = [
+  "-L", "/opt/homebrew/opt/llvm@20/lib",
+]
+
+[target.aarch64-apple-darwin]
+linker = "clang"
+
+[target.x86_64-apple-darwin]
+linker = "clang"

@@ -1,0 +1,7 @@
+PI = 3.14159
+
+func add(a, b):
+    return a + b
+
+func multiply(a, b):
+    return a * b

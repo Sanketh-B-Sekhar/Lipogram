@@ -1,0 +1,74 @@
+name = "Alex"
+age = 18
+active = true
+score = none
+
+print(string(age))
+print(integer(5.9))
+print(decimal(5))
+print(bool(0))
+print(bool("Hello"))
+
+x = 10 + 5 * 2
+print(x)
+print(10 / 4)
+print(true and false)
+print(not false)
+
+if age >= 18:
+    print("Adult")
+else:
+    print("Minor")
+
+count = 0
+while count < 3:
+    print(count)
+    count = count + 1
+
+for i in range(3):
+    print(i)
+
+func greet(n, g = "Hello"):
+    return g + " " + n
+print(greet("Sam"))
+print(greet("Alex", "Welcome"))
+
+func fact(n):
+    if n <= 1:
+        return 1
+    return n * fact(n - 1)
+print(fact(5))
+
+nums = [1, 2, 3]
+nums.append(4)
+print(nums[0])
+print(len(nums))
+
+player = {"name": "Alex", "age": 18}
+print(player["name"])
+
+s = {1, 2, 2}
+print(s)
+
+text = "Lipogram"
+print(text.upper())
+print(text[::-1])
+
+print("Name is ${name}")
+print("Age next year: ${age + 1}")
+
+import demo_helper
+print(demo_helper.add(2, 3))
+print(demo_helper.PI)
+
+try:
+    raise ValueError("demo error")
+except ValueError as e:
+    print("caught:", e)
+
+f = open("demo_out.txt", "w")
+f.write("demo file content")
+f.close()
+f = open("demo_out.txt", "r")
+print(f.read())
+f.close()

@@ -1,0 +1,36 @@
+# Rust build artifacts
+target/
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+
+# Build outputs and executables
+*.out
+*.o
+*.ll
+*.a
+
+# Temporary files
+*.tmp
+/tmp/*
+
+# macOS
+.DS_Store
+
+# Local backups
+*.bak
+*.orig
+
+# Editor
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Shakespeare temp files
+shakespeare_main.ll
+shakespeare_main.opt.ll
+liblipogram_rt.a
+shakespeare_main.o
