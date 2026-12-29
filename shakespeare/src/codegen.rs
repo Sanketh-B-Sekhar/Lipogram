@@ -1162,7 +1162,7 @@ impl Codegen {
             Statement::Assign { target, value } => match target {
                 AssignTarget::Var(name) => {
                     let ty = self.expr_type(value);
-                    let val = self.emit_expr(value, out)?;
+                                        let val = self.emit_expr(value, out)?;
                     let storage = self.var_storage(name).ok_or_else(|| {
                         Diagnostic::error(
                             format!("undefined variable '{name}' in assignment"),
@@ -1543,6 +1543,21 @@ impl Codegen {
         matches!(expr, Expr::Call { func, .. } if matches!(&**func, Expr::Var(n) if n == "range"))
     }
 
+    fn range_value_type(&self, expr: &Expr) -> LipType {
+        // Check if this is a range(...) call and determine the value type from arguments
+        if let Expr::Call { func, args } = expr {
+            if let Expr::Var(name) = func.as_ref() {
+                if name == "range" {
+                    if !args.is_empty() {
+                        // Determine the type from the first argument
+                        return self.expr_type(&args[0]);
+                    }
+                }
+            }
+        }
+        LipType::Unknown
+    }
+
     fn emit_while(
         &mut self,
         condition: &Expr,
@@ -1601,7 +1616,7 @@ impl Codegen {
         out: &mut String,
     ) -> CodegenResult<()> {
         let iter_val = self.emit_expr(iterable, out)?;
-        let iter_slot = self.reserve_cleanup_slot();
+                let iter_slot = self.reserve_cleanup_slot();
         writeln!(out, "  store %Value {iter_val}, %Value* %{iter_slot}").unwrap();
         let len_slot = self.reserve_i64_slot();
         let idx_slot = self.reserve_i64_slot();
@@ -1624,7 +1639,8 @@ impl Codegen {
         let before_loop = self.snapshot_types();
         let mut assigned = HashSet::new();
         Self::collect_assigned_vars(body, &mut assigned);
-        let range_iter = Self::is_range_call(iterable);
+        let _range_iter = Self::is_range_call(iterable);
+        let range_ty = self.range_value_type(iterable);
         let loop_lbl = self.next_label();
         let body_lbl = self.next_label();
         let inc_lbl = self.next_label();
@@ -1671,8 +1687,11 @@ impl Codegen {
         writeln!(out, "  {old} = load %Value, %Value* {ptr}").unwrap();
         self.emit_release(out, &old);
         writeln!(out, "  store %Value {item}, %Value* {ptr}").unwrap();
-        if range_iter {
+        // Set the variable type based on the range value type
+        if range_ty == LipType::Int {
             self.set_var_type(target, LipType::Int);
+        } else if range_ty == LipType::Decimal {
+            self.set_var_type(target, LipType::Decimal);
         } else {
             self.set_var_type(target, LipType::Unknown);
         }

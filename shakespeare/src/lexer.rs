@@ -210,6 +210,13 @@ impl Lexer {
                 '0'..='9' => {
                     tokens.push(self.read_number()?);
                 }
+                '#' => {
+                    // Comment: skip to end of line
+                    while self.peek() != '\n' && self.pos < self.chars.len() {
+                        self.advance();
+                    }
+                    continue;
+                }
                 '-' => {
                     // A '-' followed by a digit is a unary negative number only
                     // at the start of an expression. After a value (digit, ')',
@@ -325,8 +332,13 @@ impl Lexer {
                 }
                 '.' => {
                     let (line, col) = (self.line, self.col);
-                    self.advance();
-                    tokens.push(Token::new(TokenKind::Dot, line, col));
+                    // Check if the next character is a digit (leading-dot decimal like .5)
+                    if self.peek_next().is_some_and(|c| c.is_ascii_digit()) {
+                        tokens.push(self.read_leading_dot_decimal()?);
+                    } else {
+                        self.advance();
+                        tokens.push(Token::new(TokenKind::Dot, line, col));
+                    }
                 }
                 '[' => {
                     let (line, col) = (self.line, self.col);
@@ -483,6 +495,31 @@ impl Lexer {
         }
     }
 
+    fn read_leading_dot_decimal(&mut self) -> LexResult<Token> {
+        let (line, col) = (self.line, self.col);
+        self.advance(); // consume '.'
+        let mut s = String::new();
+        s.push('.');
+        while matches!(self.peek(), '0'..='9' | '.') {
+            let ch = self.advance();
+            if ch == '.' {
+                if s.contains('.') {
+                    return self.err("Invalid number with multiple decimal points", line, col);
+                }
+                s.push(ch);
+            } else {
+                s.push(ch);
+            }
+        }
+        let v: f64 = s.parse().map_err(|_| -> Diagnostic {
+            Diagnostic::error(
+                "Invalid decimal literal".to_string(),
+                Location::new(line, col),
+            )
+        })?;
+        Ok(Token::new(TokenKind::Decimal(v), line, col))
+    }
+
     fn read_string(&mut self) -> LexResult<Token> {
         let quote = self.advance(); // opening quote
         let (line, col) = (self.line, self.col);
@@ -628,4 +665,84 @@ mod tests {
         assert!(kinds.contains(&&TokenKind::Bool(false)));
         assert!(kinds.contains(&&TokenKind::NoneLit));
     }
+
+    #[test]
+    fn comment_full_line() {
+        let toks = lex("# This is a comment
+");
+        let kinds: Vec<&TokenKind> = toks.iter().map(|t| &t.kind).collect();
+        assert!(kinds.contains(&&TokenKind::Eof));
+    }
+
+    #[test]
+    fn comment_inline() {
+        let toks = lex("x = 5 # inline comment
+");
+        let kinds: Vec<&TokenKind> = toks.iter().map(|t| &t.kind).collect();
+        assert!(kinds.contains(&&TokenKind::Id("x".to_string())));
+        assert!(kinds.contains(&&TokenKind::Int(5)));
+        assert!(kinds.contains(&&TokenKind::Newline));
+    }
+
+    #[test]
+    fn comment_inside_string() {
+        let toks = lex(r#"x = "hello # not a comment"
+"#);
+        let kinds: Vec<&TokenKind> = toks.iter().map(|t| &t.kind).collect();
+        assert!(kinds.contains(&&TokenKind::String("hello # not a comment".to_string())));
+    }
+
+    #[test]
+    fn comment_no_interfere_indent() {
+        let toks = lex("# comment
+if x:
+    print(1)
+");
+        let kinds: Vec<&TokenKind> = toks.iter().map(|t| &t.kind).collect();
+        assert!(kinds.contains(&&TokenKind::If));
+        assert!(kinds.contains(&&TokenKind::Indent));
+        assert!(kinds.contains(&&TokenKind::Print));
+        assert!(kinds.contains(&&TokenKind::Dedent));
+    }
+
+    #[test]
+    fn comment_empty_pound() {
+        let toks = lex("#
+");
+        let kinds: Vec<&TokenKind> = toks.iter().map(|t| &t.kind).collect();
+        assert!(kinds.contains(&&TokenKind::Eof));
+    }
+
+    #[test]
+    fn comment_multiple() {
+        let toks = lex("# first
+# second
+x = 1
+");
+        let kinds: Vec<&TokenKind> = toks.iter().map(|t| &t.kind).collect();
+        assert!(kinds.contains(&&TokenKind::Eof));
+    }
+
+    #[test]
+    fn test_leading_dot() {
+        let toks = lex(".5
+");
+        // Check if we get a Decimal token
+        assert!(matches!(toks[0].kind, TokenKind::Decimal(_)), "Expected Decimal token for .5");
+    }
+
+    #[test]
+    fn test_leading_dot2() {
+        let toks = lex(".25
+");
+        assert!(matches!(toks[0].kind, TokenKind::Decimal(_)), "Expected Decimal token for .25");
+    }
+
+    #[test]
+    fn test_leading_dot3() {
+        let toks = lex(".001
+");
+        assert!(matches!(toks[0].kind, TokenKind::Decimal(_)), "Expected Decimal token for .001");
+    }
+
 }
