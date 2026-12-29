@@ -10,7 +10,7 @@ The project is Rust-only — all testing and benchmarking is done via Cargo.
 
 **Current version:** 0.1.0  
 **Release state:** First release candidate  
-**Test suite:** 415 tests passing (100 unit + 309 integration + 6 benchmark)
+**Test suite:** 424 tests passing (109 unit + 309 integration + 6 benchmark)
 
 ## Repository Layout
 
@@ -21,7 +21,7 @@ demo.lip                       # Example Lipogram program
 demo_helper.lipo               # Example module for import testing
 BENCHMARK_REPORT.md            # Benchmark methodology and results
 FINAL_PRODUCTION_READINESS_REPORT.md  # Release readiness assessment
-LIPOGRAM DOCTOR_REPORT.md     # Doctor architecture and usage
+LIPOGRAM_DOCTOR_REPORT.md     # Doctor architecture and usage
 PROJECT_SIMPLIFICATION_AUDIT.md  # Cleanup and simplification audit
 docs/history/                  # Archived engineering reports
 lipogram_doctor/              # Health-check and verification utility
@@ -67,7 +67,7 @@ benchmarks/                    # Benchmark suite (Shakespeare vs Python vs Rust)
 ### Prerequisites
 
 - Rust toolchain (cargo, rustc)
-- LLVM toolchain (llc, opt, clang) — tested with LLVM 20 via Homebrew `llvm@20`
+- LLVM toolchain (llc, opt, opt, clang) — tested with LLVM 20 via Homebrew `llvm@20`
 - On macOS with Homebrew: `brew install llvm@20`
 
 LLVM tools are discovered dynamically via `SHAKESPEARE_LLVM_BIN`, `PATH`, `llvm-config --bindir`,
@@ -325,6 +325,17 @@ The following features are not implemented. Using them will produce a clear comp
 - Collection `.format()` printing
 - Unreachable code after `return` (rejected at compile time)
 
+## Platform Support
+
+| Platform | Status | Notes |
+|----------|--------|-------|
+| macOS (Apple Silicon) | ✅ Tested | Full verification: build, test, run, benchmarks |
+| macOS (Intel) | ⚠️ Untested | Should work with Homebrew LLVM; paths discovered dynamically |
+| Linux ARM64 / x86-64 | ⚠️ Untested | Dynamic LLVM discovery; links with `-lpthread -ldl -lm` |
+| Windows ARM64 / x86-64 | ❌ Not supported | No Windows CI or testing |
+
+Cross-platform support is claimed only where tested: macOS Apple Silicon.
+
 ## Testing
 
 All testing is done via Rust/Cargo:
@@ -354,10 +365,10 @@ cargo build --release
 ```
 
 Test coverage:
-- Unit tests: 100 (lexer, parser, semantic, codegen)
+- Unit tests: 109 (lexer, parser, semantic, codegen)
 - Integration tests: 309 (native compile + run, verifying stdout and exit codes)
 - Benchmark tests: 6 (performance measurements)
-- **Total: 415 tests, all passing**
+- **Total: 424 tests, all passing**
 
 Integration tests compile actual `.lip` programs to native executables, execute them,
 and verify stdout, stderr, and exit codes. Invalid programs and edge cases are tested
@@ -410,7 +421,7 @@ The binary is produced at `lipogram_doctor/target/release/lipogram_doctor`.
 - Exit codes (non-zero on build failure)
 - Temporary file cleanup
 
-**Tests:** All 415 tests (unit + integration + benchmarks)
+**Tests:** All 424 tests (unit + integration + benchmarks)
 
 ### Exit Codes
 
@@ -430,6 +441,12 @@ for execution across all workloads, and **0.14x to 1.03x as fast as Rust**
 — this is expected for a first-release native compiler compared to a mature
 optimising compiler.
 
+Cross-platform performance claims are based on macOS Apple Silicon testing:
+- Shakespeare is 1.06x to 7.25x faster than Python across all benchmark workloads.
+- Shakespeare is 0.14x to 1.03x as fast as Rust (within 3% for string operations).
+- These measurements were obtained on macOS Apple Silicon; performance on other
+  platforms has not been verified.
+
 ## Known Limitations
 
 | Limitation | Impact | Workaround |
@@ -444,18 +461,49 @@ optimising compiler.
 | LLVM toolchain required | `llc`, `opt`, `clang` needed | Install via Homebrew or system package manager |
 | Reference counting not thread-safe | Single-threaded only | No concurrency support yet |
 
-## Platform Support
+## Development
 
-| Platform | Status | Notes |
-|----------|--------|-------|
-| macOS (Apple Silicon) | ✅ Tested | Full verification: build, test, run, benchmarks |
-| macOS (Intel) | ⚠️ Untested | Should work with Homebrew LLVM; paths discovered dynamically |
-| Linux ARM64 / x86-64 | ⚠️ Untested | Dynamic LLVM discovery; links with `-lpthread -ldl -lm` |
-| Windows ARM64 / x86-64 | ❌ Not supported | No Windows CI or testing |
+### Building Shakespeare
 
-Cross-platform support is claimed only where tested: macOS Apple Silicon.
+```bash
+cd shakespeare
+cargo build --release
+```
 
-## Contributing
+### Building lipogram_doctor
+
+```bash
+cd lipogram_doctor
+cargo build --release
+```
+
+### Running the Doctor
+
+```bash
+# Full health check
+lipogram_doctor
+
+# Run all tests
+lipogram_doctor test
+
+# Run unit tests only
+lipogram_doctor test --category unit
+
+# Run integration tests only
+lipogram_doctor test --category integration
+
+# Run benchmarks separately
+lipogram_doctor benchmarks
+
+# Check formatting
+cargo fmt --check
+
+# Run all tests via Cargo
+cd shakespeare
+cargo test
+```
+
+### Contributing
 
 Contributions are welcome. Please:
 
