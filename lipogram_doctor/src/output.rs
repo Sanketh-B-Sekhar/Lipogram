@@ -1,4 +1,4 @@
-//! Colored terminal output helpers for lithogram_doctor.
+//! Colored terminal output helpers for lipogram_doctor.
 //!
 //! Colours are emitted when stdout is a terminal and `NO_COLOR` is not set.
 //! A `--no-colour` flag forces plain output.

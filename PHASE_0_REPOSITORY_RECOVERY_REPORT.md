@@ -14,8 +14,8 @@
 `~/Documents/Lipogram` is the **same git repository** as the worktree audited earlier (same HEAD `5f273d8`, same remote), but its **working tree contains extensive uncommitted changes** that represent the "fixed" state described in the earlier development reports. Those changes were **never committed to git**.
 
 Consequently:
-- The **git HEAD** (`5f273d8`) is the **old, broken state** (what my earlier worktree audit found: string literals fail to build, division/modulo generate invalid IR, `run` fails on relative paths, no compiler conformance tests, `lithogram_doctor` and `benchmarks` have no source, etc.).
-- The **`~/Documents/Lipogram` working tree** is the **new, fixed state** (all defects resolved, 415 tests passing, `lithogram_doctor` and `benchmarks` source present, README present, dead code removed). All of this exists **only as uncommitted modifications and untracked files**.
+- The **git HEAD** (`5f273d8`) is the **old, broken state** (what my earlier worktree audit found: string literals fail to build, division/modulo generate invalid IR, `run` fails on relative paths, no compiler conformance tests, `lipogram_doctor` and `benchmarks` have no source, etc.).
+- The **`~/Documents/Lipogram` working tree** is the **new, fixed state** (all defects resolved, 415 tests passing, `lipogram_doctor` and `benchmarks` source present, README present, dead code removed). All of this exists **only as uncommitted modifications and untracked files**.
 
 **Nothing is lost.** The complete fixed source exists locally as uncommitted changes. It can be preserved by `git add` + `git commit`. No history needs to be recovered from the remote or reflog — it was never committed in the first place.
 
@@ -45,9 +45,9 @@ Consequently:
 - `shakespeare/src/ir.rs`, `shakespeare/src/optimizer.rs`
 
 **Untracked (new, never committed):**
-- `BENCHMARK_REPORT.md`, `FINAL_PRODUCTION_READINESS_REPORT.md`, `LITHOGRAM_DOCTOR_REPORT.md`, `PROJECT_SIMPLIFICATION_AUDIT.md`, `README.md`
+- `BENCHMARK_REPORT.md`, `FINAL_PRODUCTION_READINESS_REPORT.md`, `LIPOGRAM DOCTOR_REPORT.md`, `PROJECT_SIMPLIFICATION_AUDIT.md`, `README.md`
 - `benchmarks/` (Cargo.toml, Cargo.lock, src/main.rs)
-- `lithogram_doctor/` (Cargo.toml, Cargo.lock, src/*.rs)
+- `lipogram_doctor/` (Cargo.toml, Cargo.lock, src/*.rs)
 - `docs/history/` (9 archived engineering reports)
 - `shakespeare/build.rs`, `shakespeare/tests/` (benchmarks.rs, integration_tests.rs)
 
@@ -99,14 +99,14 @@ benchmarks/Cargo.toml            (lipogram_benchmarks crate)
 benchmarks/Cargo.lock
 benchmarks/src/main.rs           (benchmark suite: Shakespeare vs Python vs Rust)
 
-lithogram_doctor/Cargo.toml      (lithogram_doctor crate)
-lithogram_doctor/Cargo.lock
-lithogram_doctor/src/main.rs     (CLI: check/test/benchmarks)
-lithogram_doctor/src/lib.rs      (orchestrator)
-lithogram_doctor/src/compiler.rs (7 health checks)
-lithogram_doctor/src/environment.rs (9 env diagnostics)
-lithogram_doctor/src/output.rs   (coloured output)
-lithogram_doctor/src/tests.rs    (cargo test integration)
+lipogram_doctor/Cargo.toml      (lipogram_doctor crate)
+lipogram_doctor/Cargo.lock
+lipogram_doctor/src/main.rs     (CLI: check/test/benchmarks)
+lipogram_doctor/src/lib.rs      (orchestrator)
+lipogram_doctor/src/compiler.rs (7 health checks)
+lipogram_doctor/src/environment.rs (9 env diagnostics)
+lipogram_doctor/src/output.rs   (coloured output)
+lipogram_doctor/src/tests.rs    (cargo test integration)
 
 shakespeare/build.rs             (build script: compiles runtime.rs via rustc)
 shakespeare/tests/integration_tests.rs   (309 native compile+run tests)
@@ -120,7 +120,7 @@ README.md                        (user-facing docs)
 
 There is **no single top-level workspace**. Instead, three independent crates each declare their own `[workspace]`:
 - `shakespeare/Cargo.toml` — workspace with member `.` (only `clap` dependency; inkwell/serde/thiserror/9 workspace deps removed)
-- `lithogram_doctor/Cargo.toml` — workspace root, path-depends on `../shakespeare`, `clap`
+- `lipogram_doctor/Cargo.toml` — workspace root, path-depends on `../shakespeare`, `clap`
 - `benchmarks/Cargo.toml` — workspace root, path-depends on `../shakespeare`
 
 `shakespeare/build.rs` compiles `runtime.rs` to `liblipogram_rt.a` via `rustc --crate-type=staticlib`; `cli.rs` embeds it with `include_bytes!(concat!(env!("OUT_DIR"), "/liblipogram_rt.a"))`. No `rustc` needed at Lipogram compile time.
@@ -129,11 +129,11 @@ There is **no single top-level workspace**. Instead, three independent crates ea
 
 ## C. Missing Components — Findings
 
-### C-1. `lithogram_doctor`
+### C-1. `lipogram_doctor`
 
 **Status:** Source EXISTS and is complete. It was never missing — it was only absent from the clean HEAD checkout because it was added as **untracked files** in the `~/Documents/Lipogram` working tree.
 
-**Location:** `/Users/apple/Documents/Lipogram/lithogram_doctor/`
+**Location:** `/Users/apple/Documents/Lipogram/lipogram_doctor/`
 - `Cargo.toml`, `Cargo.lock`
 - `src/main.rs` (59 lines — clap CLI: `check`, `test`, `benchmarks`)
 - `src/lib.rs` (138 lines — `run_health_check`, `run_tests`, `run_benchmarks`)
@@ -142,9 +142,9 @@ There is **no single top-level workspace**. Instead, three independent crates ea
 - `src/output.rs` (101 lines — coloured terminal output, NO_COLOR support)
 - `src/tests.rs` (273 lines — cargo test wrapper for unit/integration/benchmarks)
 
-**Recovery procedure:** `cd /Users/apple/Documents/Lipogram && git add lithogram_doctor/ && git commit -m "..."`. No source reconstruction needed.
+**Recovery procedure:** `cd /Users/apple/Documents/Lipogram && git add lipogram_doctor/ && git commit -m "..."`. No source reconstruction needed.
 
-**Verification:** `cargo build --release` succeeds; `./target/release/lithogram_doctor` reports "All checks passed" with exit code 0 (confirmed by execution).
+**Verification:** `cargo build --release` succeeds; `./target/release/lipogram_doctor` reports "All checks passed" with exit code 0 (confirmed by execution).
 
 ### C-2. `benchmarks/` crate
 
@@ -168,7 +168,7 @@ Only 3 commits exist on `main`:
 2. `132d103` Complete Shakespeare Phase 8.2 validation and benchmarks
 3. `5f273d8` Merge remote-tracking branch 'origin/main'` (HEAD)
 
-None of these commits contain the fixed source code. The fixed codegen/runtime/cli, lithogram_doctor, benchmarks, README, tests, etc. are all **uncommitted working-tree changes**.
+None of these commits contain the fixed source code. The fixed codegen/runtime/cli, lipogram_doctor, benchmarks, README, tests, etc. are all **uncommitted working-tree changes**.
 
 ### Branches
 - `main` (current, dirty working tree)
@@ -188,7 +188,7 @@ Not investigated (preservation rule: do not apply stashes, do not reset Git). No
 
 ### Core reconciliation finding
 
-The earlier reports (`FINAL_PRODUCTION_READINESS_REPORT.md`, `BENCHMARK_REPORT.md`, `LITHOGRAM_DOCTOR_REPORT.md`, `PROJECT_SIMPLIFICATION_AUDIT.md`, `README.md`) accurately describe the **`~/Documents/Lipogram` working-tree state**, but that state is **not committed to git**. The git HEAD (`5f273d8`) is the old broken state. My earlier worktree audit (clean checkout at 5f273d8) correctly observed the old state.
+The earlier reports (`FINAL_PRODUCTION_READINESS_REPORT.md`, `BENCHMARK_REPORT.md`, `LIPOGRAM DOCTOR_REPORT.md`, `PROJECT_SIMPLIFICATION_AUDIT.md`, `README.md`) accurately describe the **`~/Documents/Lipogram` working-tree state**, but that state is **not committed to git**. The git HEAD (`5f273d8`) is the old broken state. My earlier worktree audit (clean checkout at 5f273d8) correctly observed the old state.
 
 | Issue | Earlier claim | Evidence at HEAD 5f273d8 | Evidence at ~/Documents/Lipogram working tree | Resolution |
 |-------|--------------|--------------------------|-----------------------------------------------|------------|
@@ -197,7 +197,7 @@ The earlier reports (`FINAL_PRODUCTION_READINESS_REPORT.md`, `BENCHMARK_REPORT.m
 | Division/modulo | Fixed | **BROKEN** — invalid LLVM IR (`t23` redefinition, `unreachable`) | **FIXED** — `x/4`→`2.5`, `x%3`→`1`, `7/2`→`3.5` | Fixed in working tree, uncommitted |
 | Memory ownership | Leaks fixed | **LEAKS** — no `lip_release_from_struct`, values never released | **FIXED** — `lip_retain_from_struct`/`lip_release_from_struct` with `owns_payload` flag, scope cleanup | Fixed in working tree, uncommitted |
 | Integration tests | 309 native tests | **NONE** — only IR-text unit tests in lib.rs | **309** — `tests/integration_tests.rs`, all pass | Fixed in working tree, uncommitted |
-| lithogram_doctor | Complete | **SOURCE MISSING** — only `target/` artifacts | **COMPLETE** — full source, builds, passes | Fixed in working tree, uncommitted |
+| lipogram_doctor | Complete | **SOURCE MISSING** — only `target/` artifacts | **COMPLETE** — full source, builds, passes | Fixed in working tree, uncommitted |
 | Benchmark crate | Complete | **SOURCE MISSING** — only `target/` artifacts | **COMPLETE** — `benchmarks/src/main.rs`, 8 workloads | Fixed in working tree, uncommitted |
 | README | Updated | **MISSING** | **PRESENT** — 442 lines, complete docs | Fixed in working tree, uncommitted |
 | ir.rs / optimizer.rs | Removed | **PRESENT** — 20-line and 17-line stubs | **DELETED** (in working tree) | Fixed in working tree, uncommitted |
@@ -268,7 +268,7 @@ Total: 415 passed, 0 failed
 - Each test creates a unique temp dir (PID + counter + nanoseconds) and cleans it up via `Drop`.
 - `expect_build_error` / `expect_runtime_error` helpers verify non-zero exit and stderr content.
 - Benchmarks verify output correctness before accepting timing.
-- `lithogram_doctor test` runs all three categories via `cargo test` — confirmed "All checks passed", exit 0.
+- `lipogram_doctor test` runs all three categories via `cargo test` — confirmed "All checks passed", exit 0.
 
 ### Are the tests genuine compiler correctness tests?
 
@@ -297,7 +297,7 @@ Total: 415 passed, 0 failed
 ### LLVM 20 vs 23 discrepancy (RESOLVED)
 
 - The **old** `cli.rs` (HEAD) hardcoded `/opt/homebrew/opt/llvm@20/bin` (LLVM 20).
-- `lithogram_doctor` (old binary) checked `/opt/homebrew/opt/llvm/bin` (LLVM 23) — **mismatch**.
+- `lipogram_doctor` (old binary) checked `/opt/homebrew/opt/llvm/bin` (LLVM 23) — **mismatch**.
 - The **new** `cli.rs::find_tool()` (working tree) searches: `SHAKESPEARE_LLVM_BIN` env var → PATH → `llvm-config --bindir` (llvm-config-21 down to -14) → common Homebrew/Linux/system locations → `/usr/bin` → Xcode CLT. **No hardcoded machine-specific paths.** LLVM 20 and 23 both discoverable.
 
 ### Can the project reliably discover LLVM tools?
@@ -317,9 +317,9 @@ Total: 415 passed, 0 failed
 Everything in the `~/Documents/Lipogram` working tree represents intentional, verified work. **Nothing needs to be reconstructed from scratch.** The recovery is a `git add` + `git commit`:
 
 1. **Commit all fixed source:** `shakespeare/src/{codegen,runtime,cli,semantic,modules,lexer,parser,ast,lib,main}.rs`, `shakespeare/Cargo.toml`, `shakespeare/build.rs`, `shakespeare/tests/`, `shakespeare/.cargo/config.toml`, `shakespeare/src/ir.rs` deletion, `shakespeare/src/optimizer.rs` deletion.
-2. **Commit `lithogram_doctor/`** (full source — `Cargo.toml`, `src/*.rs`).
+2. **Commit `lipogram_doctor/`** (full source — `Cargo.toml`, `src/*.rs`).
 3. **Commit `benchmarks/`** (full source — `Cargo.toml`, `src/main.rs`).
-4. **Commit `README.md`, `BENCHMARK_REPORT.md`, `FINAL_PRODUCTION_READINESS_REPORT.md`, `LITHOGRAM_DOCTOR_REPORT.md`, `PROJECT_SIMPLIFICATION_AUDIT.md`**.
+4. **Commit `README.md`, `BENCHMARK_REPORT.md`, `FINAL_PRODUCTION_READINESS_REPORT.md`, `LIPOGRAM DOCTOR_REPORT.md`, `PROJECT_SIMPLIFICATION_AUDIT.md`**.
 5. **Commit `docs/history/`** (9 archived reports — move from root as the simplification audit recommends, or keep at root; either is fine).
 6. **Commit `demo.lip`** (fixed version).
 7. **Decide on deleted Python files:** `lipogram.py`, `test_lipogram.py`, `benchmark.py`, `benchmark_full.py` are deleted in the working tree (Rust-only migration). Either commit the deletion or restore them. The reports describe this as intentional.
@@ -338,7 +338,7 @@ feat: commit completed Phase 9 fixes and release preparation
 - Add memory management (lip_retain_from_struct/lip_release_from_struct, scope cleanup)
 - Add robust LLVM tool discovery (SHAKESPEARE_LLVM_BIN, PATH, llvm-config)
 - Remove dead ir.rs/optimizer.rs stubs and unused dependencies (inkwell, serde, etc.)
-- Add lithogram_doctor health-check utility (full source)
+- Add lipogram_doctor health-check utility (full source)
 - Add benchmarks crate (full source)
 - Add 309 integration tests + 6 benchmark tests (415 total, all passing)
 - Add README.md and engineering reports
@@ -347,7 +347,7 @@ feat: commit completed Phase 9 fixes and release preparation
 
 ### What should NOT be done
 
-- Do not recreate `lithogram_doctor` or `benchmarks` from guesses — the source exists.
+- Do not recreate `lipogram_doctor` or `benchmarks` from guesses — the source exists.
 - Do not delete anything in the working tree without review.
 - Do not reset Git or checkout another branch (would lose uncommitted work).
 - Do not restore `lipogram.py`/`test_lipogram.py` unless the team wants the Python reference back.
@@ -359,7 +359,7 @@ feat: commit completed Phase 9 fixes and release preparation
 ### Immediate (this week) — preserve and verify
 
 1. **Commit the working tree** (as described in Section I). This is the highest priority — all verified work is currently uncommitted.
-2. **Run `cargo test` and `lithogram_doctor`** on the committed state to confirm everything passes.
+2. **Run `cargo test` and `lipogram_doctor`** on the committed state to confirm everything passes.
 3. **Tag a release candidate** (e.g., `v0.1.0-rc1`) once committed.
 
 ### Short-term — release polish (from PROJECT_SIMPLIFICATION_AUDIT phases 1-3)
@@ -374,7 +374,7 @@ feat: commit completed Phase 9 fixes and release preparation
 ### Medium-term — enhancements
 
 10. Implement deferred features: `try`/`except`/`finally`/`raise`, `nonlocal`, nested functions (if desired for v1.0).
-11. Add JSON output mode to `lithogram_doctor`.
+11. Add JSON output mode to `lipogram_doctor`.
 12. Lazy `range()` (currently materializes full list — memory concern for large ranges).
 13. Windows support (LLVM tool discovery doesn't include Windows paths).
 
@@ -393,7 +393,7 @@ feat: commit completed Phase 9 fixes and release preparation
 
 - Compiler builds (`cargo build --release`, no warnings, `cargo fmt --check` clean)
 - All 415 tests pass (100 unit + 309 integration + 6 benchmark)
-- `lithogram_doctor` full health check: all checks pass, exit 0
+- `lipogram_doctor` full health check: all checks pass, exit 0
 - End-to-end: `shakespeare build program.lip -o program && ./program` works
 - Strings (`@`-prefixed constants), collections, indexing/slicing, methods, interpolation
 - Division/modulo with zero-divisor runtime errors
@@ -420,4 +420,4 @@ feat: commit completed Phase 9 fixes and release preparation
 
 ### Bottom line
 
-The project is **substantially complete and release-ready** in the `~/Documents/Lipogram` working tree. All previously-reported defects are fixed, all 415 tests pass, `lithogram_doctor` and `benchmarks` are complete, and documentation is accurate. The single most important action is to **commit the uncommitted working-tree state** so the fixed code is preserved in git history.
+The project is **substantially complete and release-ready** in the `~/Documents/Lipogram` working tree. All previously-reported defects are fixed, all 415 tests pass, `lipogram_doctor` and `benchmarks` are complete, and documentation is accurate. The single most important action is to **commit the uncommitted working-tree state** so the fixed code is preserved in git history.

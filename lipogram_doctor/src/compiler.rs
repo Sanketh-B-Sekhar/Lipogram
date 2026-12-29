@@ -1,4 +1,4 @@
-//! Compiler health checks for lithogram_doctor.
+//! Compiler health checks for lipogram_doctor.
 //!
 //! Verifies that the Shakespeare toolchain can compile and execute
 //! Lipogram programs end-to-end.

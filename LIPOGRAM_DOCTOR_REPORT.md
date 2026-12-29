@@ -1,19 +1,19 @@
-# LITHOGRAM_DOCTOR_REPORT
+# LIPOGRAM DOCTOR_REPORT
 
 **Project:** Lipogram / Shakespeare
-**Tool:** lithogram_doctor (v0.1.0)
-**Location:** `/Users/apple/Documents/Lipogram/lithogram_doctor/`
+**Tool:** lipogram_doctor (v0.1.0)
+**Location:** `/Users/apple/Documents/Lipogram/lipogram_doctor/`
 
 ---
 
 ## 1. Architecture Chosen
 
-lithogram_doctor is implemented as a **standalone Rust crate** at the repository root level,
+lipogram_doctor is implemented as a **standalone Rust crate** at the repository root level,
 path-depending on the `shakespeare` library crate. It is **not** a subcommand of the
 `shakespeare` compiler binary, keeping the two tools cleanly separated:
 
 - **`shakespeare`** — the Lipogram compiler (build, run, check, version commands)
-- **`lithogram_doctor`** — the health-check and verification utility
+- **`lipogram_doctor`** — the health-check and verification utility
 
 ### Rationale
 
@@ -25,7 +25,7 @@ test execution rather than reimplementing any tests.
 ### Crate Structure
 
 ```
-lithogram_doctor/
+lipogram_doctor/
 ├── Cargo.toml
 ├── src/
 │   ├── main.rs         # CLI entry point (clap)
@@ -43,19 +43,19 @@ lithogram_doctor/
 
 | File | Purpose |
 |------|---------|
-| `lithogram_doctor/Cargo.toml` | Package manifest, clap dependency, path dep on shakespeare |
-| `lithogram_doctor/src/main.rs` | CLI entry point with subcommands: check, test, benchmarks |
-| `lithogram_doctor/src/lib.rs` | Core logic: run_health_check(), run_tests(), run_benchmarks() |
-| `lithogram_doctor/src/environment.rs` | 9 environment diagnostics (Rust, Cargo, LLVM tools, project files, build) |
-| `lithogram_doctor/src/compiler.rs` | 7 compiler health checks (binary, version, compile, run, errors, exit codes, cleanup) |
-| `lithogram_doctor/src/output.rs` | Coloured terminal output with NO_COLOR/FORCE_COLOR support |
-| `lithogram_doctor/src/tests.rs` | Test integration: runs `cargo test` for unit/integration/benchmarks |
+| `lipogram_doctor/Cargo.toml` | Package manifest, clap dependency, path dep on shakespeare |
+| `lipogram_doctor/src/main.rs` | CLI entry point with subcommands: check, test, benchmarks |
+| `lipogram_doctor/src/lib.rs` | Core logic: run_health_check(), run_tests(), run_benchmarks() |
+| `lipogram_doctor/src/environment.rs` | 9 environment diagnostics (Rust, Cargo, LLVM tools, project files, build) |
+| `lipogram_doctor/src/compiler.rs` | 7 compiler health checks (binary, version, compile, run, errors, exit codes, cleanup) |
+| `lipogram_doctor/src/output.rs` | Coloured terminal output with NO_COLOR/FORCE_COLOR support |
+| `lipogram_doctor/src/tests.rs` | Test integration: runs `cargo test` for unit/integration/benchmarks |
 
 ### Files Modified
 
 | File | Change |
 |------|--------|
-| `README.md` | Added lithogram_doctor section (installation, commands, checks, example output, exit codes); updated repository layout tree |
+| `README.md` | Added lipogram_doctor section (installation, commands, checks, example output, exit codes); updated repository layout tree |
 
 ### Files NOT Modified
 
@@ -68,7 +68,7 @@ lithogram_doctor/
 
 ## 3. Test Integration Strategy
 
-lithogram_doctor **reuses** the existing 415-test suite via `cargo test` — it does not
+lipogram_doctor **reuses** the existing 415-test suite via `cargo test` — it does not
 reimplement any tests. Categories map directly to existing test targets:
 
 | Category | Test Target | Test Count | Description |
@@ -139,17 +139,17 @@ reimplement any tests. Categories map directly to existing test targets:
 
 | Command | Behavior |
 |---------|----------|
-| `lithogram_doctor` | Full health check: environment + compiler + tests |
-| `lithogram_doctor check` | Same as default (comprehensive) |
-| `lithogram_doctor test` | Run all test categories (unit + integration + benchmarks) |
-| `lithogram_doctor test -c unit` | Run only unit tests |
-| `lithogram_doctor test -c integration` | Run only integration tests |
-| `lithogram_doctor test -c benchmarks` | Run only benchmarks |
-| `lithogram_doctor test -c all` | Run all test categories |
-| `lithogram_doctor benchmarks` | Run benchmarks only with `--nocapture` timing output |
-| `lithogram_doctor --help` | Show help |
-| `lithogram_doctor --version` | Show version |
-| `lithogram_doctor --no-colour` | Disable coloured output |
+| `lipogram_doctor` | Full health check: environment + compiler + tests |
+| `lipogram_doctor check` | Same as default (comprehensive) |
+| `lipogram_doctor test` | Run all test categories (unit + integration + benchmarks) |
+| `lipogram_doctor test -c unit` | Run only unit tests |
+| `lipogram_doctor test -c integration` | Run only integration tests |
+| `lipogram_doctor test -c benchmarks` | Run only benchmarks |
+| `lipogram_doctor test -c all` | Run all test categories |
+| `lipogram_doctor benchmarks` | Run benchmarks only with `--nocapture` timing output |
+| `lipogram_doctor --help` | Show help |
+| `lipogram_doctor --version` | Show version |
+| `lipogram_doctor --no-colour` | Disable coloured output |
 
 ---
 
@@ -180,7 +180,7 @@ Benchmarks are **separate from correctness tests**:
   - `bench_fib_iterative` — iterative fib(30)
   - `bench_function_call_overhead` — 100000 function calls
 
-A normal `lithogram_doctor` health check runs benchmarks as part of the test suite.
+A normal `lipogram_doctor` health check runs benchmarks as part of the test suite.
 They complete quickly (< 1 second each) and do not significantly delay the health check.
 
 ---
@@ -191,7 +191,7 @@ They complete quickly (< 1 second each) and do not significantly delay the healt
 - **Linux:** Full support. LLVM tools discovered via `/usr/lib/llvm-*/bin`, `/usr/bin`, PATH, or llvm-config. Links with `-lpthread -ldl -lm`.
 - **Windows:** Not tested. The discovery strategy includes `/usr/bin` and common paths but Windows paths are not included. `clang` is used as the linker on all platforms.
 - **No hardcoded paths:** All LLVM tool discovery uses dynamic strategies (env var, PATH, llvm-config, common locations). No machine-specific paths are hardcoded.
-- **No Python:** lithogram_doctor is 100% Rust/Cargo. No Python dependencies or scripts.
+- **No Python:** lipogram_doctor is 100% Rust/Cargo. No Python dependencies or scripts.
 
 ---
 
@@ -202,10 +202,10 @@ All verification performed on `/Users/apple/Documents/Lipogram`:
 ### Build
 
 ```
-cargo build --release  →  PASS (lithogram_doctor v0.1.0)
+cargo build --release  →  PASS (lipogram_doctor v0.1.0)
 ```
 
-### Full Health Check (`lithogram_doctor`)
+### Full Health Check (`lipogram_doctor`)
 
 ```
 Environment:
@@ -241,20 +241,20 @@ Exit code: 0
 
 | Command | Exit Code | Result |
 |---------|-----------|--------|
-| `lithogram_doctor` | 0 | All checks passed |
-| `lithogram_doctor check` | 0 | All checks passed |
-| `lithogram_doctor test` | 0 | All 415 tests passed |
-| `lithogram_doctor test -c unit` | 0 | 100 unit tests passed |
-| `lithogram_doctor test -c integration` | 0 | 309 integration tests passed |
-| `lithogram_doctor test -c benchmarks` | 0 | 6 benchmarks passed |
-| `lithogram_doctor benchmarks` | 0 | All 6 benchmarks completed with timing |
-| `lithogram_doctor --help` | 0 | Help displayed |
-| `lithogram_doctor --version` | 0 | Version displayed |
-| `lithogram_doctor --no-colour` | 0 | Plain output, all checks passed |
+| `lipogram_doctor` | 0 | All checks passed |
+| `lipogram_doctor check` | 0 | All checks passed |
+| `lipogram_doctor test` | 0 | All 415 tests passed |
+| `lipogram_doctor test -c unit` | 0 | 100 unit tests passed |
+| `lipogram_doctor test -c integration` | 0 | 309 integration tests passed |
+| `lipogram_doctor test -c benchmarks` | 0 | 6 benchmarks passed |
+| `lipogram_doctor benchmarks` | 0 | All 6 benchmarks completed with timing |
+| `lipogram_doctor --help` | 0 | Help displayed |
+| `lipogram_doctor --version` | 0 | Version displayed |
+| `lipogram_doctor --no-colour` | 0 | Plain output, all checks passed |
 
 ### Existing Test Suite Verification
 
-All 415 existing tests remain unchanged and pass through lithogram_doctor:
+All 415 existing tests remain unchanged and pass through lipogram_doctor:
 - 100 unit tests (lexer, parser, semantic, codegen)
 - 309 integration tests (native compile + run)
 - 6 benchmark tests (performance)
@@ -271,7 +271,7 @@ No tests were deleted, modified, or weakened.
 | Windows platform not tested | LLVM tool discovery may not find tools on Windows | Discovery strategy is extensible; Windows paths can be added |
 | No JSON output mode | Cannot easily parse results programmatically | Output is human-readable text; can be enhanced later |
 | Benchmarks run once without warmup | Timing results may have variance | Noted in existing benchmark code; acceptable for first release |
-| `lithogram_doctor` is a separate workspace | Not part of the `shakespeare` workspace Cargo.toml | Can be built independently; future workspace integration possible |
+| `lipogram_doctor` is a separate workspace | Not part of the `shakespeare` workspace Cargo.toml | Can be built independently; future workspace integration possible |
 
 ---
 

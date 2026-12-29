@@ -1,4 +1,4 @@
-//! Lithogram Doctor - health-check and verification utility for the
+//! Lipogram Doctor - health-check and verification utility for the
 //! Lipogram/Shakespeare toolchain.
 //!
 //! Provides environment diagnostics, compiler health checks, and integration
@@ -34,7 +34,7 @@ impl DoctorResult {
 pub fn run_health_check(no_colour: bool) -> DoctorResult {
     let colour = Colour::new(!no_colour);
 
-    colour.writeln(&colour.bold("LITHOGRAM DOCTOR"));
+    colour.writeln(&colour.bold("LIPOGRAM DOCTOR"));
     colour.writeln("");
 
     // Environment diagnostics.
@@ -86,7 +86,7 @@ pub fn run_health_check(no_colour: bool) -> DoctorResult {
 pub fn run_tests(categories: &[String], no_colour: bool) -> DoctorResult {
     let colour = Colour::new(!no_colour);
 
-    colour.writeln(&colour.bold("LITHOGRAM DOCTOR — Tests"));
+    colour.writeln(&colour.bold("LIPOGRAM DOCTOR — Tests"));
     colour.writeln("");
 
     let mut all_passed = true;
@@ -117,7 +117,7 @@ pub fn run_tests(categories: &[String], no_colour: bool) -> DoctorResult {
 pub fn run_benchmarks(no_colour: bool) -> DoctorResult {
     let colour = Colour::new(!no_colour);
 
-    colour.writeln(&colour.bold("LITHOGRAM DOCTOR — Benchmarks"));
+    colour.writeln(&colour.bold("LIPOGRAM DOCTOR — Benchmarks"));
     colour.writeln("");
 
     let report = tests::run_benchmarks(&colour);

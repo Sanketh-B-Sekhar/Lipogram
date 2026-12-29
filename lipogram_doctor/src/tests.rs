@@ -1,4 +1,4 @@
-//! Test integration for lithogram_doctor.
+//! Test integration for lipogram_doctor.
 //!
 //! Executes the existing Rust test suites via `cargo test` rather than
 //! reimplementing them. Categories map to the existing test files.

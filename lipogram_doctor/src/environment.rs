@@ -1,4 +1,4 @@
-//! Environment diagnostics for lithogram_doctor.
+//! Environment diagnostics for lipogram_doctor.
 //!
 //! Checks for Rust, Cargo, LLVM tools, and project configuration.
 //! Never modifies the user's system.
@@ -238,7 +238,7 @@ fn check_llvm_tool(tool: &str) -> Check {
     }
 }
 
-/// Return the project root directory (parent of lithogram_doctor's manifest dir).
+/// Return the project root directory (parent of lipogram_doctor's manifest dir).
 ///
 /// Falls back to searching upward from the current directory for a
 /// `shakespeare/` subdirectory when `CARGO_MANIFEST_DIR` is not set

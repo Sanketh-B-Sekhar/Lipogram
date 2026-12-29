@@ -21,10 +21,10 @@ demo.lip                       # Example Lipogram program
 demo_helper.lipo               # Example module for import testing
 BENCHMARK_REPORT.md            # Benchmark methodology and results
 FINAL_PRODUCTION_READINESS_REPORT.md  # Release readiness assessment
-LITHOGRAM_DOCTOR_REPORT.md     # Doctor architecture and usage
+LIPOGRAM DOCTOR_REPORT.md     # Doctor architecture and usage
 PROJECT_SIMPLIFICATION_AUDIT.md  # Cleanup and simplification audit
 docs/history/                  # Archived engineering reports
-lithogram_doctor/              # Health-check and verification utility
+lipogram_doctor/              # Health-check and verification utility
 ├── Cargo.toml                 # Rust project configuration
 ├── Cargo.lock                 # Dependency lock file
 ├── src/
@@ -363,35 +363,35 @@ Integration tests compile actual `.lip` programs to native executables, execute 
 and verify stdout, stderr, and exit codes. Invalid programs and edge cases are tested
 to ensure clear error messages.
 
-## lithogram_doctor — Health-Check Utility
+## lipogram_doctor — Health-Check Utility
 
-`lithogram_doctor` is Lipogram's Rust-native health-check and verification utility.
+`lipogram_doctor` is Lipogram's Rust-native health-check and verification utility.
 It provides environment diagnostics, compiler health checks, and integration with
 the existing test suite under one clean interface.
 
 ### Building
 
 ```bash
-cd lithogram_doctor
+cd lipogram_doctor
 cargo build --release
 ```
 
-The binary is produced at `lithogram_doctor/target/release/lithogram_doctor`.
+The binary is produced at `lipogram_doctor/target/release/lipogram_doctor`.
 
 ### Commands
 
 | Command | Description |
 |---------|-------------|
-| `lithogram_doctor` | Full health check (environment, compiler, tests) |
-| `lithogram_doctor check` | Same as default — comprehensive health check |
-| `lithogram_doctor test` | Run all existing test suites |
-| `lithogram_doctor test --category unit` | Run only unit tests |
-| `lithogram_doctor test --category integration` | Run only integration tests |
-| `lithogram_doctor test --category benchmarks` | Run only benchmark tests |
-| `lithogram_doctor benchmarks` | Run benchmark workloads separately |
-| `lithogram_doctor --help` | Show help |
-| `lithogram_doctor --version` | Show version |
-| `lithogram_doctor --no-colour` | Disable coloured output |
+| `lipogram_doctor` | Full health check (environment, compiler, tests) |
+| `lipogram_doctor check` | Same as default — comprehensive health check |
+| `lipogram_doctor test` | Run all existing test suites |
+| `lipogram_doctor test --category unit` | Run only unit tests |
+| `lipogram_doctor test --category integration` | Run only integration tests |
+| `lipogram_doctor test --category benchmarks` | Run only benchmark tests |
+| `lipogram_doctor benchmarks` | Run benchmark workloads separately |
+| `lipogram_doctor --help` | Show help |
+| `lipogram_doctor --version` | Show version |
+| `lipogram_doctor --no-colour` | Disable coloured output |
 
 ### What It Checks
 
@@ -461,7 +461,7 @@ Contributions are welcome. Please:
 
 1. Fork the repository and create a feature branch from `main`.
 2. Make your changes and verify with `cargo fmt --check`, `cargo check`, and `cargo test`.
-3. Ensure `lithogram_doctor` passes all checks.
+3. Ensure `lipogram_doctor` passes all checks.
 4. Update documentation if your change affects user-facing behavior.
 5. Submit a pull request with a clear description of the change.
 

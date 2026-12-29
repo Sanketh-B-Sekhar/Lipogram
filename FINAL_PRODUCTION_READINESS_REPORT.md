@@ -17,7 +17,7 @@
 |-----------|-------------|----------|
 | Shakespeare | Native LLVM compiler for Lipogram (Rust) | `shakespeare/` |
 | Lipogram | Indentation-based, dynamically-typed programming language | (language spec) |
-| lithogram_doctor | Health-check and verification utility | `lithogram_doctor/` |
+| lipogram_doctor | Health-check and verification utility | `lipogram_doctor/` |
 | lipogram_benchmarks | Benchmark suite (Shakespeare vs Python vs Rust) | `benchmarks/` |
 
 ### Compiler Pipeline
@@ -165,7 +165,7 @@ Integration tests compile actual `.lip` programs to native executables, execute 
 
 ---
 
-## 7. lithogram_doctor Verification
+## 7. lipogram_doctor Verification
 
 | Aspect | Status |
 |--------|--------|
@@ -180,7 +180,7 @@ Integration tests compile actual `.lip` programs to native executables, execute 
 | Help/version | ✅ `--help`, `--version` work |
 | All 415 tests pass through doctor | ✅ Verified |
 
-`lithogram_doctor` is preserved intact — not deleted, renamed, or replaced.
+`lipogram_doctor` is preserved intact — not deleted, renamed, or replaced.
 
 ---
 
@@ -192,8 +192,8 @@ Integration tests compile actual `.lip` programs to native executables, execute 
 | `cargo check` | PASS, no warnings |
 | `cargo test` | 415 passed, 0 failed |
 | `cargo build --release` | PASS |
-| lithogram_doctor build | PASS |
-| lithogram_doctor run | All checks passed |
+| lipogram_doctor build | PASS |
+| lipogram_doctor run | All checks passed |
 | benchmarks crate build | PASS (1 minor unused-field warning) |
 | benchmarks crate run | All workloads output-verified |
 | End-to-end native compilation | PASS |
@@ -236,7 +236,7 @@ LLVM tool discovery is fully dynamic (`SHAKESPEARE_LLVM_BIN` → PATH → `llvm-
 
 ### Preserved
 
-- `lithogram_doctor` (full source)
+- `lipogram_doctor` (full source)
 - All 415 meaningful tests
 - `benchmarks/` crate (full source)
 - All language functionality
@@ -272,7 +272,7 @@ LLVM tool discovery is fully dynamic (`SHAKESPEARE_LLVM_BIN` → PATH → `llvm-
 - [x] Build configuration cleaned (`profile.max`, `.cargo/config.toml`)
 - [x] Broken example fixed (`demo.lip`)
 - [x] Benchmark suite created with real measurements
-- [x] `lithogram_doctor` verified and functional
+- [x] `lipogram_doctor` verified and functional
 - [x] All 415 tests pass
 - [x] Release build succeeds
 - [x] Documentation updated (`README.md`, `BENCHMARK_REPORT.md`, `FINAL_PRODUCTION_READINESS_REPORT.md`)
@@ -284,7 +284,7 @@ LLVM tool discovery is fully dynamic (`SHAKESPEARE_LLVM_BIN` → PATH → `llvm-
 
 **READY FOR FIRST PUBLIC RELEASE**
 
-Shakespeare is a reliable, polished native compiler for Lipogram. All implemented language features behave consistently, genuine project waste has been removed, unnecessary dependencies have been eliminated, compiler and runtime reliability has been verified, performance has been measured and documented, `lithogram_doctor` is fully functional, all 415 tests pass, and documentation/examples are accurate.
+Shakespeare is a reliable, polished native compiler for Lipogram. All implemented language features behave consistently, genuine project waste has been removed, unnecessary dependencies have been eliminated, compiler and runtime reliability has been verified, performance has been measured and documented, `lipogram_doctor` is fully functional, all 415 tests pass, and documentation/examples are accurate.
 
 Remaining limitations are explicitly documented and do not prevent release. The compiler is suitable for real users to write and execute Lipogram programs, with clear error messages for unsupported features and runtime errors.
 
