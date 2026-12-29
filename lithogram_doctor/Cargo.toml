@@ -1,0 +1,15 @@
+[package]
+name = "lithogram_doctor"
+version = "0.1.0"
+edition = "2021"
+description = "Lithogram Doctor - health-check and verification utility for the Lipogram/Shakespeare toolchain"
+
+[dependencies]
+shakespeare = { path = "../shakespeare" }
+clap = { version = "4.5", features = ["derive"] }
+
+[[bin]]
+name = "lithogram_doctor"
+path = "src/main.rs"
+
+[workspace]

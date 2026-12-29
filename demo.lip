@@ -61,10 +61,9 @@ import demo_helper
 print(demo_helper.add(2, 3))
 print(demo_helper.PI)
 
-try:
-    raise ValueError("demo error")
-except ValueError as e:
-    print("caught:", e)
+err = none
+if err == none:
+    print("no error")
 
 f = open("demo_out.txt", "w")
 f.write("demo file content")

@@ -1,23 +1,32 @@
 //! LLVM code generation for Lipogram.
-//! Generates LLVM IR assembly text calling a Rust runtime via C ABI.
-//! Dynamic Lipogram values are represented as { i8, i64 } structs (tag + payload)
-//! passed BY VALUE in LLVM IR.
 //!
-//! Type tracking enables fast paths:
-//!   - Integer arithmetic: native `add i64`, `sub i64`, `mul i64`
-//!   - Decimal arithmetic: native `fadd double`, `fsub double`, `fmul double`
-//!   - Comparisons: native `icmp`, `fcmp`
-//!   - Mixed Int/Decimal: native with sitofp promotion
-//!   - Unknown/mixed types: fall back to C ABI runtime calls with runtime type guards
+//! Generates textual LLVM IR which is assembled with `llc` and linked against
+//! the runtime (`runtime.rs`).
+//!
+//! Value representation
+//! --------------------
+//! `%Value = type { i8 tag, i64 payload }`. Every `%Value` owned by generated
+//! code carries one reference to its heap payload when the tag denotes a heap
+//! object. Copies are retained with `lip_retain_from_struct`; destroyed values
+//! are released with `lip_release_from_struct`. Scalars and static string
+//! literals make those calls no-ops at runtime.
+//!
+//! Variable ownership
+//! ------------------
+//! Each variable slot (local alloca or module global) owns one reference.
+//! Loading a variable produces an owned temporary (retained); assigning to a
+//! variable transfers the RHS reference into the slot after releasing the old
+//! value. Function arguments transfer ownership from caller to callee; callees
+//! release all local/parameter slots before returning. A returned value is an
+//! owned temporary, retained independently of any local slot.
 
 use crate::ast::{AssignTarget, BinOp, Expr, Program, Statement, UnaryOp};
 use crate::diagnostics::{Diagnostic, Location};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 pub type CodegenResult<T> = std::result::Result<T, Diagnostic>;
 
-/// LLVM type representation for tracking variable types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LipType {
     Int,
@@ -29,159 +38,130 @@ pub enum LipType {
 }
 
 impl LipType {
-    #[allow(dead_code)]
-    fn tag_value(self) -> i64 {
-        match self {
-            LipType::Int => 0,
-            LipType::Decimal => 1,
-            LipType::Bool => 2,
-            LipType::None => 3,
-            LipType::String => 4,
-            LipType::Unknown => 255,
-        }
-    }
-
-    fn combine(self, other: LipType, op: BinOp) -> LipType {
-        match (self, other) {
-            (LipType::Int, LipType::Int) => match op {
-                BinOp::Div => LipType::Decimal,
-                _ => LipType::Int,
-            },
-            (LipType::Decimal, LipType::Decimal) => LipType::Decimal,
-            (LipType::Int, LipType::Decimal) | (LipType::Decimal, LipType::Int) => LipType::Decimal,
-            (LipType::Bool, LipType::Bool) => match op {
-                BinOp::And | BinOp::Or | BinOp::Eq | BinOp::Ne => LipType::Bool,
-                _ => LipType::Unknown,
-            },
-            (LipType::String, LipType::String) => match op {
-                BinOp::Add => LipType::String,
-                BinOp::Eq | BinOp::Ne => LipType::Bool,
-                _ => LipType::Unknown,
-            },
-            (a, b)
-                if matches!(
-                    op,
-                    BinOp::Eq | BinOp::Ne | BinOp::Gt | BinOp::Lt | BinOp::Ge | BinOp::Le
-                ) =>
-            {
-                match (a, b) {
-                    (LipType::Int, LipType::Int)
-                    | (LipType::Decimal, LipType::Decimal)
-                    | (LipType::Int, LipType::Decimal)
-                    | (LipType::Decimal, LipType::Int)
-                    | (LipType::Bool, LipType::Bool)
-                    | (LipType::String, LipType::String) => LipType::Bool,
-                    _ => LipType::Unknown,
-                }
-            }
-            _ => LipType::Unknown,
+    fn merge_with(self, other: LipType) -> LipType {
+        if self == other {
+            self
+        } else {
+            LipType::Unknown
         }
     }
 }
 
 const VALUE_TYPE_DEF: &str = "%Value = type { i8, i64 }";
 
-const RT_VALUE_INT: &str = "lip_value_int";
-const RT_VALUE_DECIMAL: &str = "lip_value_decimal";
-const RT_VALUE_BOOL: &str = "lip_value_bool";
-const RT_VALUE_NONE: &str = "lip_value_none";
-const RT_VALUE_STRING: &str = "lip_value_string";
-const RT_VALUE_FROM_STRUCT: &str = "lip_value_from_struct";
-const RT_VALUE_EXTRACT_TAG: &str = "lip_value_extract_tag";
-const RT_VALUE_EXTRACT_PAYLOAD: &str = "lip_value_extract_payload";
-const RT_ADD: &str = "lip_add";
-const RT_SUB: &str = "lip_sub";
-const RT_MUL: &str = "lip_mul";
-const RT_DIV: &str = "lip_div";
-const RT_MOD: &str = "lip_mod";
-const RT_POW: &str = "lip_pow";
-const RT_EQ: &str = "lip_eq";
-const RT_NE: &str = "lip_ne";
-const RT_LT: &str = "lip_lt";
-const RT_LE: &str = "lip_le";
-const RT_GT: &str = "lip_gt";
-const RT_GE: &str = "lip_ge";
-const RT_AND: &str = "lip_and";
-const RT_OR: &str = "lip_or";
-const RT_NOT: &str = "lip_not";
-const RT_NEG: &str = "lip_neg";
-const RT_IS_TRUTHY: &str = "lip_is_truthy";
-const RT_PRINT: &str = "lip_print";
-const RT_PRINTLN: &str = "lip_println";
-const RT_LEN: &str = "lip_len";
-const RT_RETAIN: &str = "lip_retain";
-const RT_RELEASE: &str = "lip_release";
+const RUNTIME_DECLS: &[&str] = &[
+    "declare i8* @lip_value_from_struct(i8, i64)",
+    "declare i8 @lip_value_extract_tag(i8*)",
+    "declare i64 @lip_value_extract_payload(i8*)",
+    "declare void @lip_release(i8*)",
+    "declare void @lip_retain_from_struct(i8, i64)",
+    "declare void @lip_release_from_struct(i8, i64, i32)",
+    "declare void @lip_print(i8*)",
+    "declare void @lip_unset_fail() noreturn",
+    "declare void @lip_println()",
+    "declare void @lip_print_space()",
+    "declare i32 @lip_is_truthy(i8*)",
+    "declare i8* @lip_add(i8*, i8*)",
+    "declare i8* @lip_sub(i8*, i8*)",
+    "declare i8* @lip_mul(i8*, i8*)",
+    "declare i8* @lip_div(i8*, i8*)",
+    "declare i8* @lip_mod(i8*, i8*)",
+    "declare i8* @lip_pow(i8*, i8*)",
+    "declare i8* @lip_eq(i8*, i8*)",
+    "declare i8* @lip_ne(i8*, i8*)",
+    "declare i8* @lip_lt(i8*, i8*)",
+    "declare i8* @lip_le(i8*, i8*)",
+    "declare i8* @lip_gt(i8*, i8*)",
+    "declare i8* @lip_ge(i8*, i8*)",
+    "declare i8* @lip_and(i8*, i8*)",
+    "declare i8* @lip_or(i8*, i8*)",
+    "declare i8* @lip_not(i8*)",
+    "declare i8* @lip_neg(i8*)",
+    "declare i8* @lip_is(i8*, i8*)",
+    "declare i8* @lip_is_not(i8*, i8*)",
+    "declare i8* @lip_in(i8*, i8*)",
+    "declare i8* @lip_not_in(i8*, i8*)",
+    "declare i8* @lip_len(i8*)",
+    "declare i8* @lip_string(i8*)",
+    "declare i8* @lip_integer(i8*)",
+    "declare i8* @lip_decimal(i8*)",
+    "declare i8* @lip_bool(i8*)",
+    "declare i8* @lip_list_create(i32, i8**)",
+    "declare i8* @lip_dict_create(i32, i8**)",
+    "declare i8* @lip_set_create(i32, i8**)",
+    "declare i8* @lip_tuple_create(i32, i8**)",
+    "declare i8* @lip_index(i8*, i8*)",
+    "declare i8* @lip_slice(i8*, i8*, i8*, i8*)",
+    "declare i8* @lip_set_index(i8*, i8*, i8*)",
+    "declare i8* @lip_set_slice(i8*, i8*, i8*, i8*, i8*)",
+    "declare i8* @lip_range_create(i32, i8**)",
+    "declare i8* @lip_method_call(i8*, i8*, i32, i8**)",
+    "declare i8* @lip_input(i8*)",
+    "declare i8* @lip_open(i8*, i8*)",
+];
+
+#[derive(Clone)]
+struct FuncSig {
+    name: String,
+    params: Vec<String>,
+    defaults: Vec<Option<Expr>>,
+}
+
+#[derive(Clone)]
+enum Storage {
+    Local(String),
+    Global(String),
+}
 
 pub struct Codegen {
-    lines: Vec<String>,
-    vars: std::collections::HashMap<String, String>,
-    vars_allocated: HashSet<String>,
-    vars_initialized: HashSet<String>,
-    vars_types: std::collections::HashMap<String, LipType>,
-    vars_unstable: HashSet<String>,
+    // Module-level
+    globals: Vec<(String, String)>, // (lipogram name, LLVM symbol without @)
+    global_symbols: HashMap<String, String>,
+    string_consts: Vec<String>,
+    strings: Vec<String>,
+    functions: HashMap<String, FuncSig>,
+    function_order: Vec<String>,
+    emitted_functions: Vec<String>,
+    // Per-function state
+    vars: HashMap<String, String>, // local name -> slot name without %
+    local_names: HashSet<String>,
+    local_slots: Vec<String>,
+    extra_slots: Vec<String>,
+    var_types: HashMap<String, LipType>,
+    prologue: String,
+    block_terminated: bool,
+    loop_stack: Vec<(String, String)>, // (continue target, break target)
+    current_func: Option<String>,
+    top_level_scope: bool,
+    // Counters
     temp_counter: usize,
     slot_counter: usize,
     label_counter: usize,
-    block_terminated: bool,
-    strings: Vec<(String, String)>,
-    current_func: Option<String>,
-    declared_functions: Vec<(String, Vec<LipType>)>,
-    emitted_functions: Vec<String>,
 }
 
 impl Codegen {
-    pub fn new(module_name: &str) -> Self {
-        let mut lines = Vec::new();
-        lines.push(format!("; Module: {module_name}"));
-        lines.push(VALUE_TYPE_DEF.to_string());
-        lines.push(String::new());
-        lines.push(format!("declare i8* @{RT_VALUE_INT}(i64)"));
-        lines.push(format!("declare i8* @{RT_VALUE_DECIMAL}(double)"));
-        lines.push(format!("declare i8* @{RT_VALUE_BOOL}(i1)"));
-        lines.push(format!("declare i8* @{RT_VALUE_NONE}()"));
-        lines.push(format!("declare i8* @{RT_VALUE_STRING}(i8*)"));
-        lines.push(format!("declare i8* @{RT_VALUE_FROM_STRUCT}(i8, i64)"));
-        lines.push(format!("declare i8 @{RT_VALUE_EXTRACT_TAG}(i8*)"));
-        lines.push(format!("declare i64 @{RT_VALUE_EXTRACT_PAYLOAD}(i8*)"));
-        lines.push(format!("declare i8* @{RT_ADD}(i8*, i8*)"));
-        lines.push(format!("declare i8* @{RT_SUB}(i8*, i8*)"));
-        lines.push(format!("declare i8* @{RT_MUL}(i8*, i8*)"));
-        lines.push(format!("declare i8* @{RT_DIV}(i8*, i8*)"));
-        lines.push(format!("declare i8* @{RT_MOD}(i8*, i8*)"));
-        lines.push(format!("declare i8* @{RT_POW}(i8*, i8*)"));
-        lines.push(format!("declare i8* @{RT_EQ}(i8*, i8*)"));
-        lines.push(format!("declare i8* @{RT_NE}(i8*, i8*)"));
-        lines.push(format!("declare i8* @{RT_LT}(i8*, i8*)"));
-        lines.push(format!("declare i8* @{RT_LE}(i8*, i8*)"));
-        lines.push(format!("declare i8* @{RT_GT}(i8*, i8*)"));
-        lines.push(format!("declare i8* @{RT_GE}(i8*, i8*)"));
-        lines.push(format!("declare i8* @{RT_AND}(i8*, i8*)"));
-        lines.push(format!("declare i8* @{RT_OR}(i8*, i8*)"));
-        lines.push(format!("declare i8* @{RT_NOT}(i8*)"));
-        lines.push(format!("declare i8* @{RT_NEG}(i8*)"));
-        lines.push(format!("declare i32 @{RT_IS_TRUTHY}(i8*)"));
-        lines.push(format!("declare void @{RT_PRINT}(i8*)"));
-        lines.push(format!("declare void @{RT_PRINTLN}()"));
-        lines.push(format!("declare i8* @{RT_LEN}(i8*)"));
-        lines.push(format!("declare void @{RT_RETAIN}(i8*)"));
-        lines.push(format!("declare void @{RT_RELEASE}(i8*)"));
-        lines.push(String::new());
-
+    pub fn new(_module_name: &str) -> Self {
         Self {
-            lines,
-            vars: std::collections::HashMap::new(),
-            vars_allocated: HashSet::new(),
-            vars_initialized: HashSet::new(),
-            vars_types: std::collections::HashMap::new(),
-            vars_unstable: HashSet::new(),
+            globals: Vec::new(),
+            global_symbols: HashMap::new(),
+            string_consts: Vec::new(),
+            strings: Vec::new(),
+            functions: HashMap::new(),
+            function_order: Vec::new(),
+            emitted_functions: Vec::new(),
+            vars: HashMap::new(),
+            local_names: HashSet::new(),
+            local_slots: Vec::new(),
+            extra_slots: Vec::new(),
+            var_types: HashMap::new(),
+            prologue: String::new(),
+            block_terminated: false,
+            loop_stack: Vec::new(),
+            current_func: None,
+            top_level_scope: false,
             temp_counter: 0,
             slot_counter: 0,
             label_counter: 0,
-            block_terminated: false,
-            strings: Vec::new(),
-            current_func: None,
-            declared_functions: Vec::new(),
-            emitted_functions: Vec::new(),
         }
     }
 
@@ -200,37 +180,270 @@ impl Codegen {
         format!("L{}", self.label_counter)
     }
 
-    fn emit_terminator(&mut self, inst: &str) -> String {
-        self.block_terminated = true;
-        format!("  {inst}\n")
+    fn err<T>(&self, msg: impl Into<String>) -> CodegenResult<T> {
+        Err(Diagnostic::error(msg.into(), Location::unknown()))
     }
 
-    fn emit_label(&mut self, name: &str) -> String {
-        let mut out = String::new();
-        if !self.block_terminated {
-            out.push_str(&format!("  br label %{name}\n"));
-        }
-        out.push_str(&format!("{name}:\n"));
-        self.block_terminated = false;
-        out
+    fn reserve_slot(&mut self) -> String {
+        let slot = self.next_slot();
+        writeln!(self.prologue, "  %{slot} = alloca %Value").unwrap();
+        slot
+    }
+
+    fn reserve_i64_slot(&mut self) -> String {
+        let slot = self.next_slot();
+        writeln!(self.prologue, "  %{slot} = alloca i64").unwrap();
+        slot
+    }
+
+    fn reserve_array_slot(&mut self, count: usize) -> String {
+        let slot = self.next_slot();
+        writeln!(self.prologue, "  %{slot} = alloca i8*, i32 {count}").unwrap();
+        slot
+    }
+
+    /// Reserve a `%Value` slot that owns one payload reference and is
+    /// released automatically when the enclosing function exits. The slot is
+    /// initialised to `none` in the function prologue so cleanup is always safe.
+    fn reserve_cleanup_slot(&mut self) -> String {
+        let slot = self.reserve_slot();
+        let t1 = self.next_temp();
+        let t2 = self.next_temp();
+        writeln!(self.prologue, "  {t1} = insertvalue %Value undef, i8 3, 0").unwrap();
+        writeln!(self.prologue, "  {t2} = insertvalue %Value {t1}, i64 0, 1").unwrap();
+        writeln!(self.prologue, "  store %Value {t2}, %Value* %{slot}").unwrap();
+        self.extra_slots.push(slot.clone());
+        slot
     }
 
     fn add_string(&mut self, s: &str) -> String {
-        let name = format!(".str{}", self.strings.len() + 1);
-        let len = s.len() + 1;
-        let escaped = s
-            .replace('\\', "\\\\")
-            .replace('\n', "\\0A")
-            .replace('\t', "\\09")
-            .replace('"', "\\22");
-        self.lines.push(format!(
-            "{name} = private constant [{len} x i8] c\"{escaped}\\00\"",
-            name = name,
-            len = len,
-            escaped = escaped
+        if let Some(pos) = self.strings.iter().position(|x| x == s) {
+            return format!("str{}", pos + 1);
+        }
+        let name = format!("str{}", self.string_consts.len() + 1);
+        let bytes = s.as_bytes();
+        let mut escaped = String::new();
+        for b in bytes {
+            match *b {
+                b'"' => escaped.push_str("\\22"),
+                b'\\' => escaped.push_str("\\5C"),
+                0x20..=0x7E => escaped.push(*b as char),
+                _ => escaped.push_str(&format!("\\{:02X}", b)),
+            }
+        }
+        escaped.push_str("\\00");
+        self.string_consts.push(format!(
+            "@{name} = private constant [{} x i8] c\"{escaped}\"",
+            bytes.len() + 1
         ));
-        self.strings.push((name.clone(), s.to_string()));
+        self.strings.push(s.to_string());
         name
+    }
+
+    fn emit_label(&mut self, out: &mut String, label: &str) {
+        if !self.block_terminated {
+            writeln!(out, "  br label %{label}").unwrap();
+        }
+        writeln!(out, "{label}:").unwrap();
+        self.block_terminated = false;
+    }
+
+    fn terminate(&mut self, out: &mut String, inst: &str) {
+        writeln!(out, "  {inst}").unwrap();
+        self.block_terminated = true;
+    }
+
+    fn emit_unreachable(&mut self, _out: &mut String) -> CodegenResult<()> {
+        if self.block_terminated {
+            return self.err("unreachable statement after terminator");
+        }
+        Ok(())
+    }
+
+    // ---- Value/aggregate construction helpers ----
+
+    fn emit_value_const(&mut self, out: &mut String, tag: i8, payload: i64) -> String {
+        let t1 = self.next_temp();
+        let t2 = self.next_temp();
+        writeln!(out, "  {t1} = insertvalue %Value undef, i8 {tag}, 0").unwrap();
+        writeln!(out, "  {t2} = insertvalue %Value {t1}, i64 {payload}, 1").unwrap();
+        t2
+    }
+
+    fn emit_value_bool(&mut self, out: &mut String, cond: &str) -> String {
+        let ext = self.next_temp();
+        writeln!(out, "  {ext} = zext i1 {cond} to i64").unwrap();
+        let t1 = self.next_temp();
+        let t2 = self.next_temp();
+        writeln!(out, "  {t1} = insertvalue %Value undef, i8 2, 0").unwrap();
+        writeln!(out, "  {t2} = insertvalue %Value {t1}, i64 {ext}, 1").unwrap();
+        t2
+    }
+
+    fn emit_value_decimal_bits(&mut self, out: &mut String, bits: &str) -> String {
+        let t1 = self.next_temp();
+        let t2 = self.next_temp();
+        writeln!(out, "  {t1} = insertvalue %Value undef, i8 1, 0").unwrap();
+        writeln!(out, "  {t2} = insertvalue %Value {t1}, i64 {bits}, 1").unwrap();
+        t2
+    }
+
+    fn emit_value_int_bits(&mut self, out: &mut String, value: &str) -> String {
+        let t1 = self.next_temp();
+        let t2 = self.next_temp();
+        writeln!(out, "  {t1} = insertvalue %Value undef, i8 0, 0").unwrap();
+        writeln!(out, "  {t2} = insertvalue %Value {t1}, i64 {value}, 1").unwrap();
+        t2
+    }
+
+    fn make_wrapper(&mut self, out: &mut String, val: &str) -> String {
+        let tag = self.next_temp();
+        let payload = self.next_temp();
+        let ptr = self.next_temp();
+        writeln!(out, "  {tag} = extractvalue %Value {val}, 0").unwrap();
+        writeln!(out, "  {payload} = extractvalue %Value {val}, 1").unwrap();
+        writeln!(
+            out,
+            "  {ptr} = call i8* @lip_value_from_struct(i8 {tag}, i64 {payload})"
+        )
+        .unwrap();
+        ptr
+    }
+
+    fn extract_wrapper_result(&mut self, out: &mut String, wrapper: &str) -> String {
+        let tag = self.next_temp();
+        let payload = self.next_temp();
+        writeln!(
+            out,
+            "  {tag} = call i8 @lip_value_extract_tag(i8* {wrapper})"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "  {payload} = call i64 @lip_value_extract_payload(i8* {wrapper})"
+        )
+        .unwrap();
+        writeln!(out, "  call void @lip_release(i8* {wrapper})").unwrap();
+        let t1 = self.next_temp();
+        let t2 = self.next_temp();
+        writeln!(out, "  {t1} = insertvalue %Value undef, i8 {tag}, 0").unwrap();
+        writeln!(out, "  {t2} = insertvalue %Value {t1}, i64 {payload}, 1").unwrap();
+        t2
+    }
+
+    fn emit_release(&mut self, out: &mut String, val: &str) {
+        let tag = self.next_temp();
+        let payload = self.next_temp();
+        writeln!(out, "  {tag} = extractvalue %Value {val}, 0").unwrap();
+        writeln!(out, "  {payload} = extractvalue %Value {val}, 1").unwrap();
+        writeln!(
+            out,
+            "  call void @lip_release_from_struct(i8 {tag}, i64 {payload}, i32 1)"
+        )
+        .unwrap();
+    }
+
+    fn emit_retain(&mut self, out: &mut String, val: &str) {
+        let tag = self.next_temp();
+        let payload = self.next_temp();
+        writeln!(out, "  {tag} = extractvalue %Value {val}, 0").unwrap();
+        writeln!(out, "  {payload} = extractvalue %Value {val}, 1").unwrap();
+        writeln!(
+            out,
+            "  call void @lip_retain_from_struct(i8 {tag}, i64 {payload})"
+        )
+        .unwrap();
+    }
+
+    fn emit_runtime_binop(
+        &mut self,
+        out: &mut String,
+        sym: &str,
+        lval: &str,
+        rval: &str,
+    ) -> String {
+        let lwrap = self.make_wrapper(out, lval);
+        let rwrap = self.make_wrapper(out, rval);
+        let res = self.next_temp();
+        writeln!(out, "  {res} = call i8* @{sym}(i8* {lwrap}, i8* {rwrap})").unwrap();
+        writeln!(out, "  call void @lip_release(i8* {lwrap})").unwrap();
+        writeln!(out, "  call void @lip_release(i8* {rwrap})").unwrap();
+        let out_val = self.extract_wrapper_result(out, &res);
+        self.emit_release(out, lval);
+        self.emit_release(out, rval);
+        out_val
+    }
+
+    fn emit_runtime_unary(&mut self, out: &mut String, sym: &str, val: &str) -> String {
+        let wrap = self.make_wrapper(out, val);
+        let res = self.next_temp();
+        writeln!(out, "  {res} = call i8* @{sym}(i8* {wrap})").unwrap();
+        writeln!(out, "  call void @lip_release(i8* {wrap})").unwrap();
+        let out_val = self.extract_wrapper_result(out, &res);
+        self.emit_release(out, val);
+        out_val
+    }
+
+    // ---- Type tracking ----
+
+    fn snapshot_types(&self) -> HashMap<String, LipType> {
+        self.var_types.clone()
+    }
+
+    fn merge_type_maps(maps: &[HashMap<String, LipType>]) -> HashMap<String, LipType> {
+        let mut keys: HashSet<String> = HashSet::new();
+        for m in maps {
+            keys.extend(m.keys().cloned());
+        }
+        let mut out = HashMap::new();
+        for k in keys {
+            let first = maps
+                .first()
+                .and_then(|m| m.get(&k).copied())
+                .unwrap_or(LipType::Unknown);
+            let mut merged = first;
+            for m in maps.iter().skip(1) {
+                let v = m.get(&k).copied().unwrap_or(LipType::Unknown);
+                merged = merged.merge_with(v);
+            }
+            out.insert(k, merged);
+        }
+        out
+    }
+
+    fn var_storage(&self, name: &str) -> Option<Storage> {
+        if self.top_level_scope {
+            self.global_symbols
+                .get(name)
+                .map(|s| Storage::Global(s.clone()))
+        } else if self.local_names.contains(name) {
+            self.vars.get(name).map(|s| Storage::Local(s.clone()))
+        } else {
+            self.global_symbols
+                .get(name)
+                .map(|s| Storage::Global(s.clone()))
+        }
+    }
+
+    fn storage_is_local(&self, name: &str) -> bool {
+        !self.top_level_scope && self.local_names.contains(name)
+    }
+
+    fn get_var_type(&self, name: &str) -> LipType {
+        if self.storage_is_local(name) || self.top_level_scope {
+            self.var_types
+                .get(name)
+                .copied()
+                .unwrap_or(LipType::Unknown)
+        } else {
+            LipType::Unknown
+        }
+    }
+
+    fn set_var_type(&mut self, name: &str, ty: LipType) {
+        if self.storage_is_local(name) || self.top_level_scope {
+            self.var_types.insert(name.to_string(), ty);
+        }
     }
 
     fn expr_type(&self, expr: &Expr) -> LipType {
@@ -240,1706 +453,1693 @@ impl Codegen {
             Expr::Bool(_) => LipType::Bool,
             Expr::None => LipType::None,
             Expr::String(_) => LipType::String,
-            Expr::Var(name) => self
-                .vars_types
-                .get(name)
-                .copied()
-                .unwrap_or(LipType::Unknown),
-            Expr::BinOp { op, left, right } => {
+            Expr::Var(name) => self.get_var_type(name),
+            Expr::BinOp { left, op, right } => {
                 let lt = self.expr_type(left);
                 let rt = self.expr_type(right);
-                LipType::combine(lt, rt, *op)
+                match op {
+                    BinOp::Add => match (lt, rt) {
+                        (LipType::Int, LipType::Int) => LipType::Int,
+                        (LipType::String, LipType::String) => LipType::String,
+                        (LipType::Decimal, LipType::Decimal)
+                        | (LipType::Int, LipType::Decimal)
+                        | (LipType::Decimal, LipType::Int) => LipType::Decimal,
+                        _ => LipType::Unknown,
+                    },
+                    BinOp::Sub | BinOp::Mul => match (lt, rt) {
+                        (LipType::Int, LipType::Int) => LipType::Int,
+                        (LipType::Decimal, LipType::Decimal)
+                        | (LipType::Int, LipType::Decimal)
+                        | (LipType::Decimal, LipType::Int) => LipType::Decimal,
+                        _ => LipType::Unknown,
+                    },
+                    BinOp::Div => match (lt, rt) {
+                        (LipType::Int, LipType::Int)
+                        | (LipType::Decimal, LipType::Decimal)
+                        | (LipType::Int, LipType::Decimal)
+                        | (LipType::Decimal, LipType::Int) => LipType::Decimal,
+                        _ => LipType::Unknown,
+                    },
+                    BinOp::Mod => match (lt, rt) {
+                        (LipType::Int, LipType::Int) => LipType::Int,
+                        (LipType::Decimal, LipType::Decimal)
+                        | (LipType::Int, LipType::Decimal)
+                        | (LipType::Decimal, LipType::Int) => LipType::Decimal,
+                        _ => LipType::Unknown,
+                    },
+                    BinOp::Pow => LipType::Unknown,
+                    BinOp::Eq
+                    | BinOp::Ne
+                    | BinOp::Gt
+                    | BinOp::Lt
+                    | BinOp::Ge
+                    | BinOp::Le
+                    | BinOp::And
+                    | BinOp::Or
+                    | BinOp::Is
+                    | BinOp::IsNot
+                    | BinOp::In
+                    | BinOp::NotIn => LipType::Bool,
+                }
             }
+            Expr::UnaryOp { op, operand } => match op {
+                UnaryOp::Neg => match self.expr_type(operand) {
+                    LipType::Int => LipType::Int,
+                    LipType::Decimal => LipType::Decimal,
+                    _ => LipType::Unknown,
+                },
+                UnaryOp::Not => LipType::Bool,
+            },
+            Expr::Call { func, .. } => match func.as_ref() {
+                Expr::Var(name) => match name.as_str() {
+                    "integer" => LipType::Int,
+                    "decimal" => LipType::Decimal,
+                    "bool" => LipType::Bool,
+                    "string" => LipType::String,
+                    "len" => LipType::Int,
+                    _ => LipType::Unknown,
+                },
+                _ => LipType::Unknown,
+            },
             _ => LipType::Unknown,
         }
     }
 
-    fn operand_is_stable(&self, expr: &Expr) -> bool {
+    // ---- Expression emission ----
+
+    fn emit_expr(&mut self, expr: &Expr, out: &mut String) -> CodegenResult<String> {
         match expr {
-            Expr::Int(_) | Expr::Decimal(_) | Expr::Bool(_) | Expr::None | Expr::String(_) => true,
-            Expr::Var(name) => !self.vars_unstable.contains(name),
-            _ => false,
+            Expr::Int(n) => Ok(self.emit_value_const(out, 0, *n)),
+            Expr::Decimal(d) => Ok(self.emit_value_const(out, 1, d.to_bits() as i64)),
+            Expr::Bool(b) => Ok(self.emit_value_const(out, 2, i64::from(*b))),
+            Expr::None => Ok(self.emit_value_const(out, 3, 0)),
+            Expr::String(s) => {
+                let sym = self.add_string(s);
+                let len = s.len() + 1;
+                let gep = self.next_temp();
+                writeln!(
+                    out,
+                    "  {gep} = getelementptr [{len} x i8], [{len} x i8]* @{sym}, i32 0, i32 0"
+                )
+                .unwrap();
+                let bits = self.next_temp();
+                writeln!(out, "  {bits} = ptrtoint i8* {gep} to i64").unwrap();
+                let t1 = self.next_temp();
+                let t2 = self.next_temp();
+                writeln!(out, "  {t1} = insertvalue %Value undef, i8 9, 0").unwrap();
+                writeln!(out, "  {t2} = insertvalue %Value {t1}, i64 {bits}, 1").unwrap();
+                Ok(t2)
+            }
+            Expr::Var(name) => self.emit_var_read(name, out),
+            Expr::BinOp { left, op, right } => {
+                let lt = self.expr_type(left);
+                let rt = self.expr_type(right);
+                let lval = self.emit_expr(left, out)?;
+                let rval = self.emit_expr(right, out)?;
+
+                let native_applicable = match op {
+                    BinOp::Add | BinOp::Sub | BinOp::Mul => {
+                        (lt == LipType::Int && rt == LipType::Int)
+                            || (lt == LipType::Decimal && rt == LipType::Decimal)
+                            || ((lt == LipType::Int && rt == LipType::Decimal)
+                                || (lt == LipType::Decimal && rt == LipType::Int))
+                    }
+                    // Comparisons require matching operand types in the
+                    // reference interpreter (mixed int/decimal comparisons
+                    // are runtime errors). Only optimise same-type cases;
+                    // equality on collections/strings/mixed values goes
+                    // through the runtime deep-equality helper.
+                    BinOp::Gt | BinOp::Lt | BinOp::Ge | BinOp::Le => {
+                        (lt == LipType::Int && rt == LipType::Int)
+                            || (lt == LipType::Decimal && rt == LipType::Decimal)
+                    }
+                    BinOp::Eq | BinOp::Ne => {
+                        (lt == LipType::Int && rt == LipType::Int)
+                            || (lt == LipType::Decimal && rt == LipType::Decimal)
+                    }
+                    _ => false,
+                };
+                if native_applicable {
+                    let res = self.emit_native_binop(*op, lt, rt, &lval, &rval, out);
+                    self.emit_release(out, &lval);
+                    self.emit_release(out, &rval);
+                    return Ok(res);
+                }
+                let sym = match op {
+                    BinOp::Add => "lip_add",
+                    BinOp::Sub => "lip_sub",
+                    BinOp::Mul => "lip_mul",
+                    BinOp::Div => "lip_div",
+                    BinOp::Mod => "lip_mod",
+                    BinOp::Pow => "lip_pow",
+                    BinOp::Eq => "lip_eq",
+                    BinOp::Ne => "lip_ne",
+                    BinOp::Lt => "lip_lt",
+                    BinOp::Le => "lip_le",
+                    BinOp::Gt => "lip_gt",
+                    BinOp::Ge => "lip_ge",
+                    BinOp::And => "lip_and",
+                    BinOp::Or => "lip_or",
+                    BinOp::Is => "lip_is",
+                    BinOp::IsNot => "lip_is_not",
+                    BinOp::In => "lip_in",
+                    BinOp::NotIn => "lip_not_in",
+                };
+                Ok(self.emit_runtime_binop(out, sym, &lval, &rval))
+            }
+            Expr::UnaryOp { op, operand } => {
+                let ot = self.expr_type(operand);
+                let val = self.emit_expr(operand, out)?;
+                if *op == UnaryOp::Neg && ot == LipType::Int {
+                    let payload = self.next_temp();
+                    let neg = self.next_temp();
+                    writeln!(out, "  {payload} = extractvalue %Value {val}, 1").unwrap();
+                    writeln!(out, "  {neg} = sub i64 0, {payload}").unwrap();
+                    let res = self.emit_value_int_bits(out, &neg);
+                    self.emit_release(out, &val);
+                    return Ok(res);
+                }
+                if *op == UnaryOp::Neg && ot == LipType::Decimal {
+                    let payload = self.next_temp();
+                    let dbl = self.next_temp();
+                    let neg = self.next_temp();
+                    let bits = self.next_temp();
+                    writeln!(out, "  {payload} = extractvalue %Value {val}, 1").unwrap();
+                    writeln!(out, "  {dbl} = bitcast i64 {payload} to double").unwrap();
+                    writeln!(out, "  {neg} = fneg double {dbl}").unwrap();
+                    writeln!(out, "  {bits} = bitcast double {neg} to i64").unwrap();
+                    let res = self.emit_value_decimal_bits(out, &bits);
+                    self.emit_release(out, &val);
+                    return Ok(res);
+                }
+                let sym = match op {
+                    UnaryOp::Neg => "lip_neg",
+                    UnaryOp::Not => "lip_not",
+                };
+                Ok(self.emit_runtime_unary(out, sym, &val))
+            }
+            Expr::Call { func, args } => self.emit_call(func, args, out),
+            Expr::List(items) => self.emit_collection(items, CollectionKind::List, out),
+            Expr::Tuple(items) => self.emit_collection(items, CollectionKind::Tuple, out),
+            Expr::Set(items) => self.emit_collection(items, CollectionKind::Set, out),
+            Expr::Dict(pairs) => self.emit_dict(pairs, out),
+            Expr::Index { obj, index } => {
+                let oval = self.emit_expr(obj, out)?;
+                let ival = self.emit_expr(index, out)?;
+                let owrap = self.make_wrapper(out, &oval);
+                let iwrap = self.make_wrapper(out, &ival);
+                let res = self.next_temp();
+                writeln!(out, "  {res} = call i8* @lip_index(i8* {owrap}, i8* {iwrap})").unwrap();
+                writeln!(out, "  call void @lip_release(i8* {owrap})").unwrap();
+                writeln!(out, "  call void @lip_release(i8* {iwrap})").unwrap();
+                let out_val = self.extract_wrapper_result(out, &res);
+                self.emit_release(out, &oval);
+                self.emit_release(out, &ival);
+                Ok(out_val)
+            }
+            Expr::Slice {
+                obj,
+                start,
+                stop,
+                step,
+            } => {
+                let oval = self.emit_expr(obj, out)?;
+                let mut opt_vals: Vec<Option<String>> = Vec::new();
+                let mut opt_wraps: Vec<Option<String>> = Vec::new();
+                for opt in [start, stop, step] {
+                    let w = if let Some(e) = opt {
+                        let v = self.emit_expr(e, out)?;
+                        let w = self.make_wrapper(out, &v);
+                        opt_vals.push(Some(v));
+                        Some(w)
+                    } else {
+                        opt_vals.push(None);
+                        None
+                    };
+                    opt_wraps.push(w);
+                }
+                let owrap = self.make_wrapper(out, &oval);
+                let null_i8 = "null";
+                let s_ptr = opt_wraps[0].as_deref().unwrap_or(null_i8);
+                let e_ptr = opt_wraps[1].as_deref().unwrap_or(null_i8);
+                let st_ptr = opt_wraps[2].as_deref().unwrap_or(null_i8);
+                let res = self.next_temp();
+                writeln!(
+                    out,
+                    "  {res} = call i8* @lip_slice(i8* {owrap}, i8* {s_ptr}, i8* {e_ptr}, i8* {st_ptr})"
+                )
+                .unwrap();
+                writeln!(out, "  call void @lip_release(i8* {owrap})").unwrap();
+                for w in opt_wraps.iter().flatten() {
+                    writeln!(out, "  call void @lip_release(i8* {w})").unwrap();
+                }
+                let out_val = self.extract_wrapper_result(out, &res);
+                self.emit_release(out, &oval);
+                for v in opt_vals.iter().flatten() {
+                    self.emit_release(out, v);
+                }
+                Ok(out_val)
+            }
+            Expr::Attribute { obj: _, name } => {
+                self.err(format!(
+                    "attribute '{name}' is not supported in this context (module imports must be resolved before codegen)"
+                ))
+            }
         }
     }
 
-    /// Check if a for loop can use a native i64 counter instead of %Value.
-    /// Safe when the loop variable is only used in integer arithmetic
-    /// and is not reassigned to a non-integer type inside the body.
-    fn can_use_native_loop_counter(&self, body: &[Statement]) -> bool {
-        // Conservative check: only enable if no assignments inside the body
-        // that could change the loop variable's type
-        for stmt in body {
-            match stmt {
-                Statement::Assign { target, .. } => {
-                    match target {
-                        AssignTarget::Var(_name) => {
-                            // If the loop variable itself is reassigned, we can't use native counter
-                            // because its type might change
-                            // We don't know the target name here without checking vars map,
-                            // so be conservative: any assignment inside body makes it unsafe
-                            return false;
+    fn emit_native_binop(
+        &mut self,
+        op: BinOp,
+        lt: LipType,
+        rt: LipType,
+        lval: &str,
+        rval: &str,
+        out: &mut String,
+    ) -> String {
+        if lt == LipType::Int && rt == LipType::Int {
+            let lp = self.next_temp();
+            let rp = self.next_temp();
+            writeln!(out, "  {lp} = extractvalue %Value {lval}, 1").unwrap();
+            writeln!(out, "  {rp} = extractvalue %Value {rval}, 1").unwrap();
+            match op {
+                BinOp::Add | BinOp::Sub | BinOp::Mul => {
+                    let res = self.next_temp();
+                    let inst = match op {
+                        BinOp::Add => "add",
+                        BinOp::Sub => "sub",
+                        BinOp::Mul => "mul",
+                        _ => unreachable!(),
+                    };
+                    writeln!(out, "  {res} = {inst} i64 {lp}, {rp}").unwrap();
+                    return self.emit_value_int_bits(out, &res);
+                }
+                BinOp::Eq | BinOp::Ne | BinOp::Gt | BinOp::Lt | BinOp::Ge | BinOp::Le => {
+                    let pred = match op {
+                        BinOp::Eq => "eq",
+                        BinOp::Ne => "ne",
+                        BinOp::Gt => "sgt",
+                        BinOp::Lt => "slt",
+                        BinOp::Ge => "sge",
+                        BinOp::Le => "sle",
+                        _ => unreachable!(),
+                    };
+                    let cmp = self.next_temp();
+                    writeln!(out, "  {cmp} = icmp {pred} i64 {lp}, {rp}").unwrap();
+                    return self.emit_value_bool(out, &cmp);
+                }
+                _ => unreachable!(),
+            }
+        }
+        // Decimal and mixed paths
+        let l_bits = self.next_temp();
+        let r_bits = self.next_temp();
+        writeln!(out, "  {l_bits} = extractvalue %Value {lval}, 1").unwrap();
+        writeln!(out, "  {r_bits} = extractvalue %Value {rval}, 1").unwrap();
+        let ld = if lt == LipType::Int {
+            let t = self.next_temp();
+            writeln!(out, "  {t} = sitofp i64 {l_bits} to double").unwrap();
+            t
+        } else {
+            let t = self.next_temp();
+            writeln!(out, "  {t} = bitcast i64 {l_bits} to double").unwrap();
+            t
+        };
+        let rd = if rt == LipType::Int {
+            let t = self.next_temp();
+            writeln!(out, "  {t} = sitofp i64 {r_bits} to double").unwrap();
+            t
+        } else {
+            let t = self.next_temp();
+            writeln!(out, "  {t} = bitcast i64 {r_bits} to double").unwrap();
+            t
+        };
+        match op {
+            BinOp::Add | BinOp::Sub | BinOp::Mul => {
+                let res = self.next_temp();
+                let inst = match op {
+                    BinOp::Add => "fadd",
+                    BinOp::Sub => "fsub",
+                    BinOp::Mul => "fmul",
+                    _ => unreachable!(),
+                };
+                writeln!(out, "  {res} = {inst} double {ld}, {rd}").unwrap();
+                let bits = self.next_temp();
+                writeln!(out, "  {bits} = bitcast double {res} to i64").unwrap();
+                self.emit_value_decimal_bits(out, &bits)
+            }
+            BinOp::Eq | BinOp::Ne | BinOp::Gt | BinOp::Lt | BinOp::Ge | BinOp::Le => {
+                let pred = match op {
+                    BinOp::Eq => "oeq",
+                    BinOp::Ne => "une",
+                    BinOp::Gt => "ogt",
+                    BinOp::Lt => "olt",
+                    BinOp::Ge => "oge",
+                    BinOp::Le => "ole",
+                    _ => unreachable!(),
+                };
+                let cmp = self.next_temp();
+                writeln!(out, "  {cmp} = fcmp {pred} double {ld}, {rd}").unwrap();
+                self.emit_value_bool(out, &cmp)
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn emit_collection(
+        &mut self,
+        items: &[Expr],
+        kind: CollectionKind,
+        out: &mut String,
+    ) -> CodegenResult<String> {
+        let mut vals = Vec::new();
+        for item in items {
+            let v = self.emit_expr(item, out)?;
+            vals.push(v);
+        }
+        let n = vals.len();
+        let arr = self.reserve_array_slot(n);
+        let mut wrappers = Vec::new();
+        for (i, v) in vals.iter().enumerate() {
+            let w = self.make_wrapper(out, v);
+            let ptr = self.next_temp();
+            writeln!(out, "  {ptr} = getelementptr i8*, i8** %{arr}, i32 {i}").unwrap();
+            writeln!(out, "  store i8* {w}, i8** {ptr}").unwrap();
+            wrappers.push(w);
+        }
+        let tmp_arr = self.next_temp();
+        writeln!(out, "  {tmp_arr} = getelementptr i8*, i8** %{arr}, i32 0").unwrap();
+        let fn_name = match kind {
+            CollectionKind::List => "lip_list_create",
+            CollectionKind::Tuple => "lip_tuple_create",
+            CollectionKind::Set => "lip_set_create",
+        };
+        let res = self.next_temp();
+        writeln!(
+            out,
+            "  {res} = call i8* @{fn_name}(i32 {n}, i8** {tmp_arr})"
+        )
+        .unwrap();
+        for w in &wrappers {
+            writeln!(out, "  call void @lip_release(i8* {w})").unwrap();
+        }
+        let out_val = self.extract_wrapper_result(out, &res);
+        for v in &vals {
+            self.emit_release(out, v);
+        }
+        Ok(out_val)
+    }
+
+    fn emit_dict(&mut self, pairs: &[(Expr, Expr)], out: &mut String) -> CodegenResult<String> {
+        let mut vals = Vec::new();
+        for (k, v) in pairs {
+            let kv = self.emit_expr(k, out)?;
+            let vv = self.emit_expr(v, out)?;
+            vals.push(kv);
+            vals.push(vv);
+        }
+        let n_pairs = pairs.len();
+        let arr = self.reserve_array_slot(n_pairs * 2);
+        let mut wrappers = Vec::new();
+        for (i, v) in vals.iter().enumerate() {
+            let w = self.make_wrapper(out, v);
+            let ptr = self.next_temp();
+            writeln!(out, "  {ptr} = getelementptr i8*, i8** %{arr}, i32 {i}").unwrap();
+            writeln!(out, "  store i8* {w}, i8** {ptr}").unwrap();
+            wrappers.push(w);
+        }
+        let tmp_arr = self.next_temp();
+        writeln!(out, "  {tmp_arr} = getelementptr i8*, i8** %{arr}, i32 0").unwrap();
+        let res = self.next_temp();
+        let total = vals.len();
+        writeln!(
+            out,
+            "  {res} = call i8* @lip_dict_create(i32 {total}, i8** {tmp_arr})"
+        )
+        .unwrap();
+        for w in &wrappers {
+            writeln!(out, "  call void @lip_release(i8* {w})").unwrap();
+        }
+        let out_val = self.extract_wrapper_result(out, &res);
+        for v in &vals {
+            self.emit_release(out, v);
+        }
+        Ok(out_val)
+    }
+
+    fn emit_builtin_call(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+        out: &mut String,
+    ) -> CodegenResult<String> {
+        match name {
+            "len" | "string" | "integer" | "decimal" | "bool" => {
+                if args.len() != 1 {
+                    return self.err(format!("{name}() takes exactly one argument"));
+                }
+                let val = self.emit_expr(&args[0], out)?;
+                let sym = match name {
+                    "len" => "lip_len",
+                    "string" => "lip_string",
+                    "integer" => "lip_integer",
+                    "decimal" => "lip_decimal",
+                    "bool" => "lip_bool",
+                    _ => unreachable!(),
+                };
+                Ok(self.emit_runtime_unary(out, sym, &val))
+            }
+            "range" => {
+                if args.is_empty() || args.len() > 3 {
+                    return self.err("range() takes 1 to 3 arguments");
+                }
+                let mut vals = Vec::new();
+                for a in args {
+                    let v = self.emit_expr(a, out)?;
+                    vals.push(v);
+                }
+                let n = vals.len();
+                let arr = self.reserve_array_slot(n);
+                let mut wrappers = Vec::new();
+                for (i, v) in vals.iter().enumerate() {
+                    let w = self.make_wrapper(out, v);
+                    let ptr = self.next_temp();
+                    writeln!(out, "  {ptr} = getelementptr i8*, i8** %{arr}, i32 {i}").unwrap();
+                    writeln!(out, "  store i8* {w}, i8** {ptr}").unwrap();
+                    wrappers.push(w);
+                }
+                let tmp_arr = self.next_temp();
+                writeln!(out, "  {tmp_arr} = getelementptr i8*, i8** %{arr}, i32 0").unwrap();
+                let res = self.next_temp();
+                writeln!(
+                    out,
+                    "  {res} = call i8* @lip_range_create(i32 {n}, i8** {tmp_arr})"
+                )
+                .unwrap();
+                for w in &wrappers {
+                    writeln!(out, "  call void @lip_release(i8* {w})").unwrap();
+                }
+                let out_val = self.extract_wrapper_result(out, &res);
+                for v in &vals {
+                    self.emit_release(out, v);
+                }
+                Ok(out_val)
+            }
+            "input" => {
+                if args.len() > 1 {
+                    return self.err("input() takes at most one argument");
+                }
+                let w = if args.len() == 1 {
+                    let v = self.emit_expr(&args[0], out)?;
+                    let w = self.make_wrapper(out, &v);
+                    Some((v, w))
+                } else {
+                    None
+                };
+                let ptr = match &w {
+                    Some((_, w)) => w.as_str(),
+                    None => "null",
+                };
+                let res = self.next_temp();
+                writeln!(out, "  {res} = call i8* @lip_input(i8* {ptr})").unwrap();
+                if let Some((v, w)) = w {
+                    writeln!(out, "  call void @lip_release(i8* {w})").unwrap();
+                    self.emit_release(out, &v);
+                }
+                Ok(self.extract_wrapper_result(out, &res))
+            }
+            "open" => {
+                if args.is_empty() || args.len() > 2 {
+                    return self.err("open() takes 1 or 2 arguments");
+                }
+                let mut vals = Vec::new();
+                for a in args {
+                    let v = self.emit_expr(a, out)?;
+                    vals.push(v);
+                }
+                let w1 = self.make_wrapper(out, &vals[0]);
+                let w2 = if vals.len() > 1 {
+                    Some(self.make_wrapper(out, &vals[1]))
+                } else {
+                    None
+                };
+                let ptr2 = w2.as_deref().unwrap_or("null");
+                let res = self.next_temp();
+                writeln!(out, "  {res} = call i8* @lip_open(i8* {w1}, i8* {ptr2})").unwrap();
+                writeln!(out, "  call void @lip_release(i8* {w1})").unwrap();
+                if let Some(w) = &w2 {
+                    writeln!(out, "  call void @lip_release(i8* {w})").unwrap();
+                }
+                let out_val = self.extract_wrapper_result(out, &res);
+                for v in &vals {
+                    self.emit_release(out, v);
+                }
+                Ok(out_val)
+            }
+            "pow" => {
+                if args.len() != 2 {
+                    return self.err("pow() takes exactly two arguments");
+                }
+                let base = self.emit_expr(&args[0], out)?;
+                let exp = self.emit_expr(&args[1], out)?;
+                let bw = self.make_wrapper(out, &base);
+                let ew = self.make_wrapper(out, &exp);
+                let res = self.next_temp();
+                writeln!(out, "  {res} = call i8* @lip_pow(i8* {bw}, i8* {ew})").unwrap();
+                writeln!(out, "  call void @lip_release(i8* {bw})").unwrap();
+                writeln!(out, "  call void @lip_release(i8* {ew})").unwrap();
+                let out_val = self.extract_wrapper_result(out, &res);
+                self.emit_release(out, &base);
+                self.emit_release(out, &exp);
+                Ok(out_val)
+            }
+            "ValueError" | "TypeError" => self.err(format!(
+                "{name}() exceptions are not supported by the native compiler"
+            )),
+            "print" => self.err("print is a statement in Lipogram"),
+            _ => self.err(format!("unknown builtin '{name}'")),
+        }
+    }
+
+    fn emit_call(&mut self, func: &Expr, args: &[Expr], out: &mut String) -> CodegenResult<String> {
+        match func {
+            Expr::Var(name) => {
+                if matches!(
+                    name.as_str(),
+                    "len"
+                        | "string"
+                        | "integer"
+                        | "decimal"
+                        | "bool"
+                        | "range"
+                        | "input"
+                        | "open"
+                        | "pow"
+                        | "ValueError"
+                        | "TypeError"
+                        | "print"
+                ) {
+                    return self.emit_builtin_call(name, args, out);
+                }
+                let sig = self.functions.get(name).cloned().ok_or_else(|| {
+                    Diagnostic::error(format!("'{name}' is not callable"), Location::unknown())
+                })?;
+                let total = sig.params.len();
+                let min_args = total - sig.defaults.iter().filter(|d| d.is_some()).count();
+                if args.len() < min_args || args.len() > total {
+                    return self.err(format!(
+                        "Function '{name}' takes {total} arguments but {} were given",
+                        args.len()
+                    ));
+                }
+                let mut arg_vals = Vec::new();
+                for a in args {
+                    let v = self.emit_expr(a, out)?;
+                    arg_vals.push(v);
+                }
+                for i in args.len()..total {
+                    let def = sig.defaults[i].clone().ok_or_else(|| {
+                        Diagnostic::error(
+                            format!("Missing argument for parameter in '{name}'"),
+                            Location::unknown(),
+                        )
+                    })?;
+                    let v = self.emit_expr(&def, out)?;
+                    arg_vals.push(v);
+                }
+                let arg_list = arg_vals
+                    .iter()
+                    .map(|v| format!("%Value {v}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let res = self.next_temp();
+                writeln!(out, "  {res} = call %Value @{name}({arg_list})").unwrap();
+                // Ownership of argument references transfers to the callee.
+                Ok(res)
+            }
+            Expr::Attribute { obj, name } => {
+                let oval = self.emit_expr(obj, out)?;
+                let mut arg_vals = Vec::new();
+                for a in args {
+                    let v = self.emit_expr(a, out)?;
+                    arg_vals.push(v);
+                }
+                let method_sym = self.add_string(name);
+                let method_len = name.len() + 1;
+                let method_gep = self.next_temp();
+                writeln!(
+                    out,
+                    "  {method_gep} = getelementptr [{method_len} x i8], [{method_len} x i8]* @{method_sym}, i32 0, i32 0"
+                )
+                .unwrap();
+                let n = arg_vals.len();
+                let arr = if n > 0 {
+                    self.reserve_array_slot(n)
+                } else {
+                    String::new()
+                };
+                let mut wrappers = Vec::new();
+                for (i, v) in arg_vals.iter().enumerate() {
+                    let w = self.make_wrapper(out, v);
+                    let ptr = self.next_temp();
+                    writeln!(out, "  {ptr} = getelementptr i8*, i8** %{arr}, i32 {i}").unwrap();
+                    writeln!(out, "  store i8* {w}, i8** {ptr}").unwrap();
+                    wrappers.push(w);
+                }
+                let arr_ptr = if n > 0 {
+                    let p = self.next_temp();
+                    writeln!(out, "  {p} = getelementptr i8*, i8** %{arr}, i32 0").unwrap();
+                    p
+                } else {
+                    "null".to_string()
+                };
+                let owrap = self.make_wrapper(out, &oval);
+                let res = self.next_temp();
+                writeln!(
+                    out,
+                    "  {res} = call i8* @lip_method_call(i8* {owrap}, i8* {method_gep}, i32 {n}, i8** {arr_ptr})"
+                )
+                .unwrap();
+                writeln!(out, "  call void @lip_release(i8* {owrap})").unwrap();
+                for w in &wrappers {
+                    writeln!(out, "  call void @lip_release(i8* {w})").unwrap();
+                }
+                let out_val = self.extract_wrapper_result(out, &res);
+                self.emit_release(out, &oval);
+                for v in &arg_vals {
+                    self.emit_release(out, v);
+                }
+                Ok(out_val)
+            }
+            _ => self.err("function call expression not supported"),
+        }
+    }
+
+    // ---- Statement emission ----
+
+    fn emit_stmt(&mut self, stmt: &Statement, out: &mut String) -> CodegenResult<()> {
+        self.emit_unreachable(out)?;
+        match stmt {
+            Statement::Expr(expr) => {
+                let v = self.emit_expr(expr, out)?;
+                self.emit_release(out, &v);
+                Ok(())
+            }
+            Statement::Print { args } => {
+                for (i, (arg, space_before)) in args.iter().enumerate() {
+                    let v = self.emit_expr(arg, out)?;
+                    let w = self.make_wrapper(out, &v);
+                    if i > 0 && *space_before {
+                        writeln!(out, "  call void @lip_print_space()").unwrap();
+                    }
+                    writeln!(out, "  call void @lip_print(i8* {w})").unwrap();
+                    writeln!(out, "  call void @lip_release(i8* {w})").unwrap();
+                    self.emit_release(out, &v);
+                }
+                writeln!(out, "  call void @lip_println()").unwrap();
+                Ok(())
+            }
+            Statement::Assign { target, value } => match target {
+                AssignTarget::Var(name) => {
+                    let ty = self.expr_type(value);
+                    let val = self.emit_expr(value, out)?;
+                    let storage = self.var_storage(name).ok_or_else(|| {
+                        Diagnostic::error(
+                            format!("undefined variable '{name}' in assignment"),
+                            Location::unknown(),
+                        )
+                    })?;
+                    let ptr = match &storage {
+                        Storage::Local(slot) => format!("%{slot}"),
+                        Storage::Global(sym) => format!("@{sym}"),
+                    };
+                    let old = self.next_temp();
+                    writeln!(out, "  {old} = load %Value, %Value* {ptr}").unwrap();
+                    self.emit_release(out, &old);
+                    writeln!(out, "  store %Value {val}, %Value* {ptr}").unwrap();
+                    self.set_var_type(name, ty);
+                    Ok(())
+                }
+                AssignTarget::Index { obj, index } => {
+                    let oval = self.emit_expr(obj, out)?;
+                    let ival = self.emit_expr(index, out)?;
+                    let vval = self.emit_expr(value, out)?;
+                    let ow = self.make_wrapper(out, &oval);
+                    let iw = self.make_wrapper(out, &ival);
+                    let vw = self.make_wrapper(out, &vval);
+                    let res = self.next_temp();
+                    writeln!(
+                        out,
+                        "  {res} = call i8* @lip_set_index(i8* {ow}, i8* {iw}, i8* {vw})"
+                    )
+                    .unwrap();
+                    writeln!(out, "  call void @lip_release(i8* {res})").unwrap();
+                    writeln!(out, "  call void @lip_release(i8* {ow})").unwrap();
+                    writeln!(out, "  call void @lip_release(i8* {iw})").unwrap();
+                    writeln!(out, "  call void @lip_release(i8* {vw})").unwrap();
+                    self.emit_release(out, &oval);
+                    self.emit_release(out, &ival);
+                    self.emit_release(out, &vval);
+                    Ok(())
+                }
+                AssignTarget::Slice {
+                    obj,
+                    start,
+                    stop,
+                    step,
+                } => {
+                    let oval = self.emit_expr(obj, out)?;
+                    let mut opt_vals: Vec<Option<String>> = Vec::new();
+                    let mut opt_wraps: Vec<Option<String>> = Vec::new();
+                    for opt in [start, stop, step] {
+                        if let Some(e) = opt {
+                            let v = self.emit_expr(e, out)?;
+                            let w = self.make_wrapper(out, &v);
+                            opt_vals.push(Some(v));
+                            opt_wraps.push(Some(w));
+                        } else {
+                            opt_vals.push(None);
+                            opt_wraps.push(None);
                         }
-                        _ => return false,
+                    }
+                    let vval = self.emit_expr(value, out)?;
+                    let ow = self.make_wrapper(out, &oval);
+                    let vw = self.make_wrapper(out, &vval);
+                    let s_ptr = opt_wraps[0].as_deref().unwrap_or("null");
+                    let e_ptr = opt_wraps[1].as_deref().unwrap_or("null");
+                    let st_ptr = opt_wraps[2].as_deref().unwrap_or("null");
+                    let res = self.next_temp();
+                    writeln!(
+                        out,
+                        "  {res} = call i8* @lip_set_slice(i8* {ow}, i8* {s_ptr}, i8* {e_ptr}, i8* {st_ptr}, i8* {vw})"
+                    )
+                    .unwrap();
+                    writeln!(out, "  call void @lip_release(i8* {res})").unwrap();
+                    writeln!(out, "  call void @lip_release(i8* {ow})").unwrap();
+                    writeln!(out, "  call void @lip_release(i8* {vw})").unwrap();
+                    for w in opt_wraps.iter().flatten() {
+                        writeln!(out, "  call void @lip_release(i8* {w})").unwrap();
+                    }
+                    self.emit_release(out, &oval);
+                    self.emit_release(out, &vval);
+                    for v in opt_vals.iter().flatten() {
+                        self.emit_release(out, v);
+                    }
+                    Ok(())
+                }
+            },
+            Statement::If { branches, orelse } => self.emit_if(branches, orelse, out),
+            Statement::While { condition, body } => self.emit_while(condition, body, out),
+            Statement::For {
+                target,
+                iterable,
+                body,
+            } => self.emit_for(target, iterable, body, out),
+            Statement::FuncDef { name, .. } => {
+                if self.current_func.is_some() || !self.top_level_scope {
+                    self.err("nested function definitions are not supported by the native compiler")
+                } else {
+                    // Top-level definitions were emitted before main.
+                    let _ = name;
+                    Ok(())
+                }
+            }
+            Statement::Return { value } => {
+                if self.current_func.is_none() {
+                    return self.err("return outside of function");
+                }
+                let val = if let Some(v) = value {
+                    self.emit_expr(v, out)?
+                } else {
+                    self.emit_value_const(out, 3, 0)
+                };
+                self.emit_local_cleanup(out);
+                self.terminate(out, &format!("ret %Value {val}"));
+                Ok(())
+            }
+            Statement::Break => {
+                let target = self
+                    .loop_stack
+                    .last()
+                    .map(|(_, exit)| exit.clone())
+                    .ok_or_else(|| {
+                        Diagnostic::error("break outside loop".to_string(), Location::unknown())
+                    })?;
+                self.terminate(out, &format!("br label %{target}"));
+                Ok(())
+            }
+            Statement::Continue => {
+                let target = self
+                    .loop_stack
+                    .last()
+                    .map(|(cont, _)| cont.clone())
+                    .ok_or_else(|| {
+                        Diagnostic::error("continue outside loop".to_string(), Location::unknown())
+                    })?;
+                self.terminate(out, &format!("br label %{target}"));
+                Ok(())
+            }
+            Statement::Global { .. } => Ok(()),
+            Statement::Nonlocal { .. } => {
+                self.err("nonlocal is not supported by the native compiler (nested functions are deferred)")
+            }
+            Statement::Import { module, .. } => self.err(format!(
+                "import '{module}' was not resolved before codegen (imports must be at top level)"
+            )),
+            Statement::FromImport { module, .. } => self.err(format!(
+                "from-import '{module}' was not resolved before codegen (imports must be at top level)"
+            )),
+            Statement::Try { .. } => {
+                self.err("try/except/finally is not supported by the native compiler yet")
+            }
+            Statement::Raise { .. } => {
+                self.err("raise is not supported by the native compiler yet")
+            }
+        }
+    }
+
+    /// Emit an owned read of a variable slot, honouring the reference
+    /// environment model: an unassigned local falls back to a same-named
+    /// global, and an unassigned variable with no value raises at runtime.
+    fn emit_var_read(&mut self, name: &str, out: &mut String) -> CodegenResult<String> {
+        let local_slot = if !self.top_level_scope && self.local_names.contains(name) {
+            self.vars.get(name).cloned()
+        } else {
+            None
+        };
+        if let Some(slot) = local_slot {
+            if let Some(gsym) = self.global_symbols.get(name).cloned() {
+                let lv = self.next_temp();
+                writeln!(out, "  {lv} = load %Value, %Value* %{slot}").unwrap();
+                let ltag = self.next_temp();
+                writeln!(out, "  {ltag} = extractvalue %Value {lv}, 0").unwrap();
+                let is_unset = self.next_temp();
+                writeln!(out, "  {is_unset} = icmp eq i8 {ltag}, 11").unwrap();
+                let fallback = self.next_label();
+                let use_local = self.next_label();
+                let merge = self.next_label();
+                self.terminate(
+                    out,
+                    &format!("br i1 {is_unset}, label %{fallback}, label %{use_local}"),
+                );
+                self.emit_label(out, &fallback);
+                let gv = self.next_temp();
+                writeln!(out, "  {gv} = load %Value, %Value* @{gsym}").unwrap();
+                self.emit_retain(out, &gv);
+                self.terminate(out, &format!("br label %{merge}"));
+                self.emit_label(out, &use_local);
+                self.emit_retain(out, &lv);
+                self.terminate(out, &format!("br label %{merge}"));
+                self.emit_label(out, &merge);
+                let res = self.next_temp();
+                writeln!(
+                    out,
+                    "  {res} = phi %Value [ {gv}, %{fallback} ], [ {lv}, %{use_local} ]"
+                )
+                .unwrap();
+                return Ok(res);
+            }
+            return Ok(self.emit_checked_slot_load(out, &format!("%{slot}")));
+        }
+        if let Some(gsym) = self.global_symbols.get(name).cloned() {
+            return Ok(self.emit_checked_slot_load(out, &format!("@{gsym}")));
+        }
+        // If the name is a known function, it cannot be used as a value
+        // (first-class functions are deferred).
+        if self.functions.contains_key(name) {
+            return Err(Diagnostic::error(
+                format!("first-class functions are not supported: '{name}'"),
+                Location::unknown(),
+            ));
+        }
+        Err(Diagnostic::error(
+            format!("undefined variable '{name}'"),
+            Location::unknown(),
+        ))
+    }
+
+    fn emit_checked_slot_load(&mut self, out: &mut String, ptr: &str) -> String {
+        let v = self.next_temp();
+        writeln!(out, "  {v} = load %Value, %Value* {ptr}").unwrap();
+        let tag = self.next_temp();
+        writeln!(out, "  {tag} = extractvalue %Value {v}, 0").unwrap();
+        let is_unset = self.next_temp();
+        writeln!(out, "  {is_unset} = icmp eq i8 {tag}, 11").unwrap();
+        let fail_lbl = self.next_label();
+        let ok_lbl = self.next_label();
+        self.terminate(
+            out,
+            &format!("br i1 {is_unset}, label %{fail_lbl}, label %{ok_lbl}"),
+        );
+        self.emit_label(out, &fail_lbl);
+        writeln!(out, "  call void @lip_unset_fail()").unwrap();
+        self.terminate(out, "unreachable");
+        self.emit_label(out, &ok_lbl);
+        self.emit_retain(out, &v);
+        v
+    }
+
+    fn emit_truthy(&mut self, out: &mut String, val: &str) -> String {
+        let wrap = self.make_wrapper(out, val);
+        let ct = self.next_temp();
+        writeln!(out, "  {ct} = call i32 @lip_is_truthy(i8* {wrap})").unwrap();
+        writeln!(out, "  call void @lip_release(i8* {wrap})").unwrap();
+        let cond = self.next_temp();
+        writeln!(out, "  {cond} = icmp ne i32 {ct}, 0").unwrap();
+        self.emit_release(out, val);
+        cond
+    }
+
+    fn emit_if(
+        &mut self,
+        branches: &[(Expr, Vec<Statement>)],
+        orelse: &Option<Vec<Statement>>,
+        out: &mut String,
+    ) -> CodegenResult<()> {
+        let merge = self.next_label();
+        let before = self.snapshot_types();
+        let mut results: Vec<HashMap<String, LipType>> = Vec::new();
+        let mut any_reached = false;
+        for (cond, body) in branches {
+            // Each condition is evaluated with the types from before the
+            // whole if/elif chain, not with types left over from the previous
+            // branch body.
+            self.var_types = before.clone();
+            let then_lbl = self.next_label();
+            let false_lbl = self.next_label();
+            let cond_val = self.emit_expr(cond, out)?;
+            let cond_bool = self.emit_truthy(out, &cond_val);
+            self.terminate(
+                out,
+                &format!("br i1 {cond_bool}, label %{then_lbl}, label %{false_lbl}"),
+            );
+            self.var_types = before.clone();
+            self.emit_label(out, &then_lbl);
+            for s in body {
+                self.emit_stmt(s, out)?;
+            }
+            results.push(self.snapshot_types());
+            if !self.block_terminated {
+                self.terminate(out, &format!("br label %{merge}"));
+                any_reached = true;
+            }
+            self.emit_label(out, &false_lbl);
+        }
+        self.var_types = before.clone();
+        if let Some(body) = orelse {
+            for s in body {
+                self.emit_stmt(s, out)?;
+            }
+            results.push(self.snapshot_types());
+            if !self.block_terminated {
+                self.terminate(out, &format!("br label %{merge}"));
+                any_reached = true;
+            }
+        } else {
+            results.push(before.clone());
+            if !self.block_terminated {
+                self.terminate(out, &format!("br label %{merge}"));
+                any_reached = true;
+            }
+        }
+        self.var_types = Self::merge_type_maps(&results);
+        if any_reached {
+            self.emit_label(out, &merge);
+        } else {
+            self.block_terminated = true;
+        }
+        Ok(())
+    }
+
+    fn collect_assigned_vars(stmts: &[Statement], out: &mut HashSet<String>) {
+        fn walk(stmt: &Statement, out: &mut HashSet<String>) {
+            match stmt {
+                Statement::Assign {
+                    target: AssignTarget::Var(name),
+                    ..
+                } => {
+                    out.insert(name.clone());
+                }
+                Statement::If { branches, orelse } => {
+                    for (_, body) in branches {
+                        for s in body {
+                            walk(s, out);
+                        }
+                    }
+                    if let Some(body) = orelse {
+                        for s in body {
+                            walk(s, out);
+                        }
+                    }
+                }
+                Statement::While { body, .. } => {
+                    for s in body {
+                        walk(s, out);
+                    }
+                }
+                Statement::For { target, body, .. } => {
+                    out.insert(target.clone());
+                    for s in body {
+                        walk(s, out);
+                    }
+                }
+                Statement::Try {
+                    body,
+                    handlers,
+                    orelse,
+                    finally,
+                } => {
+                    for s in body {
+                        walk(s, out);
+                    }
+                    for (_, var, b) in handlers {
+                        if let Some(v) = var {
+                            out.insert(v.clone());
+                        }
+                        for s in b {
+                            walk(s, out);
+                        }
+                    }
+                    if let Some(b) = orelse {
+                        for s in b {
+                            walk(s, out);
+                        }
+                    }
+                    if let Some(b) = finally {
+                        for s in b {
+                            walk(s, out);
+                        }
                     }
                 }
                 _ => {}
             }
         }
-        true
+        for s in stmts {
+            walk(s, out);
+        }
     }
 
-    fn emit_expr(&mut self, expr: &Expr) -> CodegenResult<(String, String)> {
-        let mut out = String::new();
-        let result = match expr {
-            Expr::Int(v) => {
-                let t1 = self.next_temp();
-                let t2 = self.next_temp();
-                out.push_str(&format!(
-                    "  {t1} = insertvalue %Value undef, i8 0, 0
-"
-                ));
-                out.push_str(&format!(
-                    "  {t2} = insertvalue %Value {t1}, i64 {v}, 1
-"
-                ));
-                t2
-            }
-            Expr::Decimal(v) => {
-                let t1 = self.next_temp();
-                let t2 = self.next_temp();
-                out.push_str(&format!(
-                    "  {t1} = insertvalue %Value undef, i8 1, 0
-"
-                ));
-                out.push_str(&format!(
-                    "  {t2} = insertvalue %Value {t1}, i64 {}, 1
-",
-                    v.to_bits()
-                ));
-                t2
-            }
-            Expr::Bool(v) => {
-                let b = if *v { 1 } else { 0 };
-                let t1 = self.next_temp();
-                let t2 = self.next_temp();
-                out.push_str(&format!(
-                    "  {t1} = insertvalue %Value undef, i8 2, 0
-"
-                ));
-                out.push_str(&format!(
-                    "  {t2} = insertvalue %Value {t1}, i64 {b}, 1
-"
-                ));
-                t2
-            }
-            Expr::None => {
-                let t1 = self.next_temp();
-                let t2 = self.next_temp();
-                out.push_str(&format!(
-                    "  {t1} = insertvalue %Value undef, i8 3, 0
-"
-                ));
-                out.push_str(&format!(
-                    "  {t2} = insertvalue %Value {t1}, i64 0, 1
-"
-                ));
-                t2
-            }
-            Expr::String(v) => {
-                let gvar = self.add_string(v);
-                let gep = self.next_temp();
-                out.push_str(&format!(
-                    "  {gep} = getelementptr [{len} x i8], [{len} x i8]* @{gvar}, i32 0, i32 0
-",
-                    len = v.len() + 1,
-                    gvar = gvar
-                ));
-                let ptr_bits = self.next_temp();
-                let t1 = self.next_temp();
-                let t2 = self.next_temp();
-                out.push_str(&format!(
-                    "  {ptr_bits} = ptrtoint i8* {gep} to i64
-"
-                ));
-                out.push_str(&format!(
-                    "  {t1} = insertvalue %Value undef, i8 4, 0
-"
-                ));
-                out.push_str(&format!(
-                    "  {t2} = insertvalue %Value {t1}, i64 {ptr_bits}, 1
-"
-                ));
-                t2
-            }
-            Expr::Var(name) => {
-                let slot = self.vars.get(name).cloned().ok_or_else(|| {
-                    Diagnostic::error(format!("undefined variable '{name}'"), Location::unknown())
-                })?;
-                let t = self.next_temp();
-                out.push_str(&format!(
-                    "  {t} = load %Value, %Value* %{slot}
-"
-                ));
-                t
-            }
-            Expr::BinOp { left, op, right } => {
-                match op {
-                    BinOp::And => {
-                        return self.emit_short_circuit_and(left, right);
-                    }
-                    BinOp::Or => {
-                        return self.emit_short_circuit_or(left, right);
-                    }
-                    _ => {}
-                }
-                let (l_ir, l_var) = self.emit_expr(left)?;
-                let (r_ir, r_var) = self.emit_expr(right)?;
-                out.push_str(&l_ir);
-                out.push_str(&r_ir);
-
-                // Native fast paths - only when both operands are statically known
-                // AND their types are stable (variables never reassigned)
-                let lt = self.expr_type(left);
-                let rt = self.expr_type(right);
-                let left_stable = self.operand_is_stable(left);
-                let right_stable = self.operand_is_stable(right);
-
-                if left_stable && right_stable && lt == LipType::Int && rt == LipType::Int {
-                    return self.emit_native_int_binop(*op, left, right, &mut out, &l_var, &r_var);
-                }
-
-                if left_stable && right_stable && lt == LipType::Decimal && rt == LipType::Decimal {
-                    return self
-                        .emit_native_decimal_binop(*op, left, right, &mut out, &l_var, &r_var);
-                }
-
-                if left_stable
-                    && right_stable
-                    && ((lt == LipType::Int && rt == LipType::Decimal)
-                        || (lt == LipType::Decimal && rt == LipType::Int))
-                {
-                    return self.emit_native_mixed_binop(
-                        *op, left, right, &mut out, &l_var, &r_var, lt, rt,
-                    );
-                }
-
-                // Runtime type guard for unknown/unstable operand types
-                return self.emit_runtime_guarded_binop(
-                    *op, left, right, &mut out, &l_var, &r_var, lt, rt,
-                );
-            }
-            Expr::UnaryOp { op, operand } => {
-                let (ov_ir, ov_var) = self.emit_expr(operand)?;
-                out.push_str(&ov_ir);
-
-                // Native unary negation for known Int operand
-                if *op == UnaryOp::Neg {
-                    let ot = self.expr_type(operand);
-                    if ot == LipType::Int && self.operand_is_stable(operand) {
-                        let payload = self.next_temp();
-                        let result = self.next_temp();
-                        out.push_str(&format!("  {payload} = extractvalue %Value {ov_var}, 1\n"));
-                        out.push_str(&format!("  {result} = sub i64 0, {payload}\n"));
-                        let t1 = self.next_temp();
-                        let t2 = self.next_temp();
-                        out.push_str(&format!("  {t1} = insertvalue %Value undef, i8 0, 0\n"));
-                        out.push_str(&format!(
-                            "  {t2} = insertvalue %Value {t1}, i64 {result}, 1\n"
-                        ));
-                        return Ok((out.clone(), t2));
-                    }
-                    if ot == LipType::Decimal && self.operand_is_stable(operand) {
-                        let payload = self.next_temp();
-                        let dbl = self.next_temp();
-                        let neg = self.next_temp();
-                        out.push_str(&format!("  {payload} = extractvalue %Value {ov_var}, 1\n"));
-                        out.push_str(&format!("  {dbl} = bitcast i64 {payload} to double\n"));
-                        out.push_str(&format!("  {neg} = fneg double {dbl}\n"));
-                        let neg_bits = self.next_temp();
-                        out.push_str(&format!("  {neg_bits} = bitcast double {neg} to i64\n"));
-                        let t1 = self.next_temp();
-                        let t2 = self.next_temp();
-                        out.push_str(&format!("  {t1} = insertvalue %Value undef, i8 1, 0\n"));
-                        out.push_str(&format!(
-                            "  {t2} = insertvalue %Value {t1}, i64 {neg_bits}, 1\n"
-                        ));
-                        return Ok((out.clone(), t2));
-                    }
-                }
-
-                // Generic path: convert %Value to i8* for runtime call
-                let t = self.next_temp();
-                let rt = match op {
-                    UnaryOp::Neg => RT_NEG,
-                    UnaryOp::Not => RT_NOT,
-                };
-                out.push_str(&format!("  {t} = call i8* @{rt}(i8* {ov_var})\n"));
-                t
-            }
-
-            Expr::Call { func, args } => match func.as_ref() {
-                Expr::Var(name) if name == "print" => {
-                    let mut vals = String::new();
-                    for arg in args {
-                        let (ir, val) = self.emit_expr(arg)?;
-                        vals.push_str(&ir);
-                        let p_tag = self.next_temp();
-                        let p_payload = self.next_temp();
-                        out.push_str(&format!("  {p_tag} = extractvalue %Value {val}, 0\n"));
-                        out.push_str(&format!("  {p_payload} = extractvalue %Value {val}, 1\n"));
-                        let p_ptr = self.next_temp();
-                        out.push_str(&format!("  {p_ptr} = call i8* @lip_value_from_struct(i8 {p_tag}, i64 {p_payload})\n"));
-                        vals.push_str(&format!("  call void @lip_print(i8* {p_ptr})\n"));
-                    }
-                    vals.push_str("  call void @lip_println()\n");
-                    let t = self.next_temp();
-                    out.push_str(&vals);
-                    out.push_str(&format!("  {t} = call i8* @lip_value_none()\n"));
-                    t
-                }
-                Expr::Var(name) => {
-                    let mut arg_irs = String::new();
-                    let mut arg_vars = Vec::new();
-                    for arg in args {
-                        let (ir, val) = self.emit_expr(arg)?;
-                        arg_irs.push_str(&ir);
-                        arg_vars.push(val);
-                    }
-                    out.push_str(&arg_irs);
-                    let arg_list = arg_vars
-                        .iter()
-                        .map(|v| format!("%Value {v}"))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    let t = self.next_temp();
-                    out.push_str(&format!(
-                        "  {t} = call %Value @{name}({args})\n",
-                        name = name,
-                        args = arg_list
-                    ));
-                    t
-                }
-                _ => {
-                    return Err(Diagnostic::error(
-                        "function call not yet codegenned".to_string(),
-                        Location::unknown(),
-                    ))
-                }
-            },
-            _ => {
-                eprintln!("DEBUG: unhandled expr: {:?}", expr);
-                return Err(Diagnostic::error(
-                    "expression not yet codegenned".to_string(),
-                    Location::unknown(),
-                ));
-            }
-        };
-        Ok((out, result))
+    fn is_range_call(expr: &Expr) -> bool {
+        matches!(expr, Expr::Call { func, .. } if matches!(&**func, Expr::Var(n) if n == "range"))
     }
 
-    fn emit_native_int_binop(
+    fn emit_while(
         &mut self,
-        op: BinOp,
-        left: &Expr,
-        right: &Expr,
+        condition: &Expr,
+        body: &[Statement],
         out: &mut String,
-        l_var: &str,
-        r_var: &str,
-    ) -> CodegenResult<(String, String)> {
-        let l_payload = self.next_temp();
-        let r_payload = self.next_temp();
-        writeln!(out, "  {l_payload} = extractvalue %Value {l_var}, 1").unwrap();
-        writeln!(out, "  {r_payload} = extractvalue %Value {r_var}, 1").unwrap();
-
-        let result = self.next_temp();
-        match op {
-            BinOp::Add => writeln!(out, "  {result} = add i64 {l_payload}, {r_payload}").unwrap(),
-            BinOp::Sub => writeln!(out, "  {result} = sub i64 {l_payload}, {r_payload}").unwrap(),
-            BinOp::Mul => writeln!(out, "  {result} = mul i64 {l_payload}, {r_payload}").unwrap(),
-            BinOp::Eq => {
-                writeln!(out, "  {result} = icmp eq i64 {l_payload}, {r_payload}").unwrap()
-            }
-            BinOp::Ne => {
-                writeln!(out, "  {result} = icmp ne i64 {l_payload}, {r_payload}").unwrap()
-            }
-            BinOp::Gt => {
-                writeln!(out, "  {result} = icmp sgt i64 {l_payload}, {r_payload}").unwrap()
-            }
-            BinOp::Lt => {
-                writeln!(out, "  {result} = icmp slt i64 {l_payload}, {r_payload}").unwrap()
-            }
-            BinOp::Ge => {
-                writeln!(out, "  {result} = icmp sge i64 {l_payload}, {r_payload}").unwrap()
-            }
-            BinOp::Le => {
-                writeln!(out, "  {result} = icmp sle i64 {l_payload}, {r_payload}").unwrap()
-            }
-            BinOp::Div => {
-                let l_d = self.next_temp();
-                let r_d = self.next_temp();
-                let result_d = self.next_temp();
-                let result_bits = self.next_temp();
-                writeln!(out, "  {l_d} = sitofp i64 {l_payload} to double").unwrap();
-                writeln!(out, "  {r_d} = sitofp i64 {r_payload} to double").unwrap();
-                writeln!(out, "  {result_d} = fdiv double {l_d}, {r_d}").unwrap();
-                writeln!(out, "  {result_bits} = bitcast double {result_d} to i64").unwrap();
-                let t1 = self.next_temp();
-                let t2 = self.next_temp();
-                writeln!(out, "  {t1} = insertvalue %Value undef, i8 1, 0").unwrap();
-                writeln!(
-                    out,
-                    "  {t2} = insertvalue %Value {t1}, i64 {result_bits}, 1"
-                )
-                .unwrap();
-                return Ok((out.clone(), t2));
-            }
-            BinOp::Mod => {
-                return self.emit_generic_binop(op, left, right, out, l_var, r_var);
-            }
-            _ => {
-                return Err(Diagnostic::error(
-                    "operator not yet codegenned for native int path".to_string(),
-                    Location::unknown(),
-                ));
-            }
-        };
-
-        let is_cmp = matches!(
-            op,
-            BinOp::Eq | BinOp::Ne | BinOp::Gt | BinOp::Lt | BinOp::Ge | BinOp::Le
+    ) -> CodegenResult<()> {
+        let before_loop = self.snapshot_types();
+        // Variables assigned inside a loop can change type between iterations,
+        // so their statically tracked type is not valid at the loop head.
+        let mut assigned = HashSet::new();
+        Self::collect_assigned_vars(body, &mut assigned);
+        for name in &assigned {
+            self.var_types.insert(name.clone(), LipType::Unknown);
+        }
+        let loop_lbl = self.next_label();
+        let body_lbl = self.next_label();
+        let exit_lbl = self.next_label();
+        self.terminate(out, &format!("br label %{loop_lbl}"));
+        self.emit_label(out, &loop_lbl);
+        let cond_val = self.emit_expr(condition, out)?;
+        let cond_bool = self.emit_truthy(out, &cond_val);
+        self.terminate(
+            out,
+            &format!("br i1 {cond_bool}, label %{body_lbl}, label %{exit_lbl}"),
         );
-        let tag = if is_cmp { 2 } else { 0 };
-        let ct1 = self.next_temp();
-        let ct2 = self.next_temp();
-        if is_cmp {
-            let result_ext = self.next_temp();
-            writeln!(out, "  {result_ext} = zext i1 {result} to i64").unwrap();
-            writeln!(out, "  {ct1} = insertvalue %Value undef, i8 {tag}, 0").unwrap();
-            writeln!(
-                out,
-                "  {ct2} = insertvalue %Value {ct1}, i64 {result_ext}, 1"
+        self.var_types = before_loop.clone();
+        for name in &assigned {
+            self.var_types.insert(name.clone(), LipType::Unknown);
+        }
+        self.emit_label(out, &body_lbl);
+        self.loop_stack.push((loop_lbl.clone(), exit_lbl.clone()));
+        for s in body {
+            self.emit_stmt(s, out)?;
+        }
+        self.loop_stack.pop();
+        let after_body = self.snapshot_types();
+        if !self.block_terminated {
+            self.terminate(out, &format!("br label %{loop_lbl}"));
+        }
+        self.emit_label(out, &exit_lbl);
+        let mut after = Self::merge_type_maps(&[before_loop, after_body]);
+        // Break paths can bypass the end-of-body state, so any variable
+        // assigned in the loop is conservatively unknown after the loop.
+        for name in &assigned {
+            after.insert(name.clone(), LipType::Unknown);
+        }
+        self.var_types = after;
+        Ok(())
+    }
+
+    fn emit_for(
+        &mut self,
+        target: &str,
+        iterable: &Expr,
+        body: &[Statement],
+        out: &mut String,
+    ) -> CodegenResult<()> {
+        let iter_val = self.emit_expr(iterable, out)?;
+        let iter_slot = self.reserve_cleanup_slot();
+        writeln!(out, "  store %Value {iter_val}, %Value* %{iter_slot}").unwrap();
+        let len_slot = self.reserve_i64_slot();
+        let idx_slot = self.reserve_i64_slot();
+        // Compute len(iterable)
+        let wrap = self.make_wrapper(out, &iter_val);
+        let len_w = self.next_temp();
+        writeln!(out, "  {len_w} = call i8* @lip_len(i8* {wrap})").unwrap();
+        let len_payload = self.next_temp();
+        writeln!(
+            out,
+            "  {len_payload} = call i64 @lip_value_extract_payload(i8* {len_w})"
+        )
+        .unwrap();
+        writeln!(out, "  call void @lip_release(i8* {len_w})").unwrap();
+        writeln!(out, "  call void @lip_release(i8* {wrap})").unwrap();
+        // The iterable reference stored in the slot is released at loop exit.
+        writeln!(out, "  store i64 0, i64* %{idx_slot}").unwrap();
+        writeln!(out, "  store i64 {len_payload}, i64* %{len_slot}").unwrap();
+
+        let before_loop = self.snapshot_types();
+        let mut assigned = HashSet::new();
+        Self::collect_assigned_vars(body, &mut assigned);
+        let range_iter = Self::is_range_call(iterable);
+        let loop_lbl = self.next_label();
+        let body_lbl = self.next_label();
+        let inc_lbl = self.next_label();
+        let exit_lbl = self.next_label();
+        self.terminate(out, &format!("br label %{loop_lbl}"));
+        self.emit_label(out, &loop_lbl);
+        let idx = self.next_temp();
+        let len = self.next_temp();
+        let cmp = self.next_temp();
+        writeln!(out, "  {idx} = load i64, i64* %{idx_slot}").unwrap();
+        writeln!(out, "  {len} = load i64, i64* %{len_slot}").unwrap();
+        writeln!(out, "  {cmp} = icmp slt i64 {idx}, {len}").unwrap();
+        self.terminate(
+            out,
+            &format!("br i1 {cmp}, label %{body_lbl}, label %{exit_lbl}"),
+        );
+        self.emit_label(out, &body_lbl);
+        self.var_types = before_loop.clone();
+        for name in &assigned {
+            self.var_types.insert(name.clone(), LipType::Unknown);
+        }
+        // Assign the current iteration value to the loop target.
+        let iter_cur = self.next_temp();
+        writeln!(out, "  {iter_cur} = load %Value, %Value* %{iter_slot}").unwrap();
+        let itw = self.make_wrapper(out, &iter_cur);
+        let iv = self.emit_value_int_bits(out, &idx);
+        let iw = self.make_wrapper(out, &iv);
+        let item_w = self.next_temp();
+        writeln!(out, "  {item_w} = call i8* @lip_index(i8* {itw}, i8* {iw})").unwrap();
+        writeln!(out, "  call void @lip_release(i8* {iw})").unwrap();
+        writeln!(out, "  call void @lip_release(i8* {itw})").unwrap();
+        let item = self.extract_wrapper_result(out, &item_w);
+        let storage = self.var_storage(target).ok_or_else(|| {
+            Diagnostic::error(
+                format!("undefined loop variable '{target}'"),
+                Location::unknown(),
             )
-            .unwrap();
+        })?;
+        let ptr = match &storage {
+            Storage::Local(slot) => format!("%{slot}"),
+            Storage::Global(sym) => format!("@{sym}"),
+        };
+        let old = self.next_temp();
+        writeln!(out, "  {old} = load %Value, %Value* {ptr}").unwrap();
+        self.emit_release(out, &old);
+        writeln!(out, "  store %Value {item}, %Value* {ptr}").unwrap();
+        if range_iter {
+            self.set_var_type(target, LipType::Int);
         } else {
-            writeln!(out, "  {ct1} = insertvalue %Value undef, i8 {tag}, 0").unwrap();
-            writeln!(out, "  {ct2} = insertvalue %Value {ct1}, i64 {result}, 1").unwrap();
-        }
-        Ok((out.clone(), ct2))
-    }
-
-    fn emit_native_decimal_binop(
-        &mut self,
-        op: BinOp,
-        left: &Expr,
-        right: &Expr,
-        out: &mut String,
-        l_var: &str,
-        r_var: &str,
-    ) -> CodegenResult<(String, String)> {
-        let l_payload = self.next_temp();
-        let r_payload = self.next_temp();
-        writeln!(out, "  {l_payload} = extractvalue %Value {l_var}, 1").unwrap();
-        writeln!(out, "  {r_payload} = extractvalue %Value {r_var}, 1").unwrap();
-
-        let l_double = self.next_temp();
-        let r_double = self.next_temp();
-        writeln!(out, "  {l_double} = bitcast i64 {l_payload} to double").unwrap();
-        writeln!(out, "  {r_double} = bitcast i64 {r_payload} to double").unwrap();
-
-        let result = self.next_temp();
-        match op {
-            BinOp::Add => writeln!(out, "  {result} = fadd double {l_double}, {r_double}").unwrap(),
-            BinOp::Sub => writeln!(out, "  {result} = fsub double {l_double}, {r_double}").unwrap(),
-            BinOp::Mul => writeln!(out, "  {result} = fmul double {l_double}, {r_double}").unwrap(),
-            BinOp::Div => writeln!(out, "  {result} = fdiv double {l_double}, {r_double}").unwrap(),
-            BinOp::Eq => {
-                writeln!(out, "  {result} = fcmp oeq double {l_double}, {r_double}").unwrap()
-            }
-            BinOp::Ne => {
-                writeln!(out, "  {result} = fcmp une double {l_double}, {r_double}").unwrap()
-            }
-            BinOp::Gt => {
-                writeln!(out, "  {result} = fcmp ogt double {l_double}, {r_double}").unwrap()
-            }
-            BinOp::Lt => {
-                writeln!(out, "  {result} = fcmp olt double {l_double}, {r_double}").unwrap()
-            }
-            BinOp::Ge => {
-                writeln!(out, "  {result} = fcmp oge double {l_double}, {r_double}").unwrap()
-            }
-            BinOp::Le => {
-                writeln!(out, "  {result} = fcmp ole double {l_double}, {r_double}").unwrap()
-            }
-            BinOp::Mod => {
-                return self.emit_generic_binop(op, left, right, out, l_var, r_var);
-            }
-            _ => {
-                return Err(Diagnostic::error(
-                    "operator not yet codegenned for native decimal path".to_string(),
-                    Location::unknown(),
-                ));
-            }
-        };
-
-        let is_cmp = matches!(
-            op,
-            BinOp::Eq | BinOp::Ne | BinOp::Gt | BinOp::Lt | BinOp::Ge | BinOp::Le
-        );
-        let ct1 = self.next_temp();
-        let ct2 = self.next_temp();
-        if is_cmp {
-            let result_ext = self.next_temp();
-            writeln!(out, "  {result_ext} = zext i1 {result} to i64").unwrap();
-            writeln!(out, "  {ct1} = insertvalue %Value undef, i8 2, 0").unwrap();
-            writeln!(
-                out,
-                "  {ct2} = insertvalue %Value {ct1}, i64 {result_ext}, 1"
-            )
-            .unwrap();
-        } else {
-            let result_bits = self.next_temp();
-            writeln!(out, "  {result_bits} = bitcast double {result} to i64").unwrap();
-            writeln!(out, "  {ct1} = insertvalue %Value undef, i8 1, 0").unwrap();
-            writeln!(
-                out,
-                "  {ct2} = insertvalue %Value {ct1}, i64 {result_bits}, 1"
-            )
-            .unwrap();
-        }
-        Ok((out.clone(), ct2))
-    }
-
-    fn emit_native_mixed_binop(
-        &mut self,
-        op: BinOp,
-        _left: &Expr,
-        _right: &Expr,
-        out: &mut String,
-        l_var: &str,
-        r_var: &str,
-        lt: LipType,
-        _rt: LipType,
-    ) -> CodegenResult<(String, String)> {
-        let l_payload = self.next_temp();
-        let r_payload = self.next_temp();
-        writeln!(out, "  {l_payload} = extractvalue %Value {l_var}, 1").unwrap();
-        writeln!(out, "  {r_payload} = extractvalue %Value {r_var}, 1").unwrap();
-
-        let l_dbl = self.next_temp();
-        let r_dbl = self.next_temp();
-        writeln!(out, "  {l_dbl} = bitcast i64 {l_payload} to double").unwrap();
-        writeln!(out, "  {r_dbl} = bitcast i64 {r_payload} to double").unwrap();
-
-        let l_sitofp = self.next_temp();
-        let r_sitofp = self.next_temp();
-        writeln!(out, "  {l_sitofp} = sitofp i64 {l_payload} to double").unwrap();
-        writeln!(out, "  {r_sitofp} = sitofp i64 {r_payload} to double").unwrap();
-
-        let l_is_int = lt == LipType::Int;
-        let left_dbl = self.next_temp();
-        let right_dbl = self.next_temp();
-        writeln!(
-            out,
-            "  {left_dbl} = select i1 {l_is_int}, double {l_sitofp}, double {l_dbl}"
-        )
-        .unwrap();
-        writeln!(
-            out,
-            "  {right_dbl} = select i1 {l_is_int}, double {r_dbl}, double {r_sitofp}"
-        )
-        .unwrap();
-
-        let result = self.next_temp();
-        match op {
-            BinOp::Add => {
-                writeln!(out, "  {result} = fadd double {left_dbl}, {right_dbl}").unwrap()
-            }
-            BinOp::Sub => {
-                writeln!(out, "  {result} = fsub double {left_dbl}, {right_dbl}").unwrap()
-            }
-            BinOp::Mul => {
-                writeln!(out, "  {result} = fmul double {left_dbl}, {right_dbl}").unwrap()
-            }
-            BinOp::Div => {
-                writeln!(out, "  {result} = fdiv double {left_dbl}, {right_dbl}").unwrap()
-            }
-            BinOp::Eq => {
-                writeln!(out, "  {result} = fcmp oeq double {left_dbl}, {right_dbl}").unwrap()
-            }
-            BinOp::Ne => {
-                writeln!(out, "  {result} = fcmp une double {left_dbl}, {right_dbl}").unwrap()
-            }
-            BinOp::Gt => {
-                writeln!(out, "  {result} = fcmp ogt double {left_dbl}, {right_dbl}").unwrap()
-            }
-            BinOp::Lt => {
-                writeln!(out, "  {result} = fcmp olt double {left_dbl}, {right_dbl}").unwrap()
-            }
-            BinOp::Ge => {
-                writeln!(out, "  {result} = fcmp oge double {left_dbl}, {right_dbl}").unwrap()
-            }
-            BinOp::Le => {
-                writeln!(out, "  {result} = fcmp ole double {left_dbl}, {right_dbl}").unwrap()
-            }
-            BinOp::Mod => {
-                let floor_div = self.next_temp();
-                let floor_prod = self.next_temp();
-                writeln!(out, "  {floor_div} = call double @llvm.floor(double fdiv double {left_dbl}, {right_dbl})").unwrap();
-                writeln!(out, "  {floor_prod} = fmul double {floor_div}, {right_dbl}").unwrap();
-                writeln!(out, "  {result} = fsub double {left_dbl}, {floor_prod}").unwrap();
-            }
-            _ => {
-                return Err(Diagnostic::error(
-                    "operator not yet codegenned for native mixed path".to_string(),
-                    Location::unknown(),
-                ));
-            }
-        };
-
-        let is_cmp = matches!(
-            op,
-            BinOp::Eq | BinOp::Ne | BinOp::Gt | BinOp::Lt | BinOp::Ge | BinOp::Le
-        );
-        let ct1 = self.next_temp();
-        let ct2 = self.next_temp();
-        if is_cmp {
-            let result_ext = self.next_temp();
-            writeln!(out, "  {result_ext} = zext i1 {result} to i64").unwrap();
-            writeln!(out, "  {ct1} = insertvalue %Value undef, i8 2, 0").unwrap();
-            writeln!(
-                out,
-                "  {ct2} = insertvalue %Value {ct1}, i64 {result_ext}, 1"
-            )
-            .unwrap();
-        } else if op == BinOp::Mod {
-            writeln!(out, "  {ct1} = insertvalue %Value undef, i8 1, 0").unwrap();
-            writeln!(out, "  {ct2} = insertvalue %Value {ct1}, i64 {result}, 1").unwrap();
-        } else {
-            let result_bits = self.next_temp();
-            writeln!(out, "  {result_bits} = bitcast double {result} to i64").unwrap();
-            writeln!(out, "  {ct1} = insertvalue %Value undef, i8 1, 0").unwrap();
-            writeln!(
-                out,
-                "  {ct2} = insertvalue %Value {ct1}, i64 {result_bits}, 1"
-            )
-            .unwrap();
-        }
-        Ok((out.clone(), ct2))
-    }
-
-    fn emit_generic_binop(
-        &mut self,
-        op: BinOp,
-        _left: &Expr,
-        _right: &Expr,
-        out: &mut String,
-        l_var: &str,
-        r_var: &str,
-    ) -> CodegenResult<(String, String)> {
-        let rt = match op {
-            BinOp::Add => RT_ADD,
-            BinOp::Sub => RT_SUB,
-            BinOp::Mul => RT_MUL,
-            BinOp::Div => RT_DIV,
-            BinOp::Mod => RT_MOD,
-            BinOp::Pow => RT_POW,
-            BinOp::Eq => RT_EQ,
-            BinOp::Ne => RT_NE,
-            BinOp::Gt => RT_GT,
-            BinOp::Lt => RT_LT,
-            BinOp::Ge => RT_GE,
-            BinOp::Le => RT_LE,
-            BinOp::And | BinOp::Or => {
-                return Err(Diagnostic::error(
-                    "use short-circuit path for and/or".to_string(),
-                    Location::unknown(),
-                ))
-            }
-            _ => {
-                return Err(Diagnostic::error(
-                    "operator not yet codegenned".to_string(),
-                    Location::unknown(),
-                ))
-            }
-        };
-
-        let l_tag = self.next_temp();
-        let l_payload = self.next_temp();
-        writeln!(out, "  {l_tag} = extractvalue %Value {l_var}, 0").unwrap();
-        writeln!(out, "  {l_payload} = extractvalue %Value {l_var}, 1").unwrap();
-        let l_ptr = self.next_temp();
-        writeln!(
-            out,
-            "  {l_ptr} = call i8* @lip_value_from_struct(i8 {l_tag}, i64 {l_payload})"
-        )
-        .unwrap();
-
-        let r_tag = self.next_temp();
-        let r_payload = self.next_temp();
-        writeln!(out, "  {r_tag} = extractvalue %Value {r_var}, 0").unwrap();
-        writeln!(out, "  {r_payload} = extractvalue %Value {r_var}, 1").unwrap();
-        let r_ptr = self.next_temp();
-        writeln!(
-            out,
-            "  {r_ptr} = call i8* @lip_value_from_struct(i8 {r_tag}, i64 {r_payload})"
-        )
-        .unwrap();
-
-        let result_ptr = self.next_temp();
-        writeln!(
-            out,
-            "  {result_ptr} = call i8* @{rt}(i8* {l_ptr}, i8* {r_ptr})"
-        )
-        .unwrap();
-
-        let r_tag2 = self.next_temp();
-        let r_payload2 = self.next_temp();
-        writeln!(
-            out,
-            "  {r_tag2} = call i8 @lip_value_extract_tag(i8* {result_ptr})"
-        )
-        .unwrap();
-        writeln!(
-            out,
-            "  {r_payload2} = call i64 @lip_value_extract_payload(i8* {result_ptr})"
-        )
-        .unwrap();
-        let t = self.next_temp();
-        let t2 = self.next_temp();
-        writeln!(out, "  {t} = insertvalue %Value undef, i8 {r_tag2}, 0").unwrap();
-        writeln!(out, "  {t2} = insertvalue %Value {t}, i64 {r_payload2}, 1").unwrap();
-        Ok((out.clone(), t2))
-    }
-
-    fn emit_runtime_guarded_binop(
-        &mut self,
-        op: BinOp,
-        _left: &Expr,
-        _right: &Expr,
-        out: &mut String,
-        l_var: &str,
-        r_var: &str,
-        _lt: LipType,
-        _rt: LipType,
-    ) -> CodegenResult<(String, String)> {
-        let result_slot = self.next_slot();
-        let l1 = self.next_label();
-        let l2 = self.next_label();
-        let l3 = self.next_label();
-        let ldec_path = self.next_label();
-        let l4 = self.next_label();
-        let l5 = self.next_label();
-        let _l6 = self.next_label();
-        let merge = self.next_label();
-        writeln!(out, "  %{result_slot} = alloca %Value").unwrap();
-
-        let l_tag = self.next_temp();
-        let r_tag = self.next_temp();
-        writeln!(out, "  {l_tag} = extractvalue %Value {l_var}, 0").unwrap();
-        writeln!(out, "  {r_tag} = extractvalue %Value {r_var}, 0").unwrap();
-
-        let l_is_int = self.next_temp();
-        let r_is_int = self.next_temp();
-        let both_int = self.next_temp();
-        writeln!(out, "  {l_is_int} = icmp eq i8 {l_tag}, 0").unwrap();
-        writeln!(out, "  {r_is_int} = icmp eq i8 {r_tag}, 0").unwrap();
-        writeln!(out, "  {both_int} = and i1 {l_is_int}, {r_is_int}").unwrap();
-        writeln!(out, "  br i1 {both_int}, label %{l1}, label %{l2}").unwrap();
-
-        writeln!(out, "{l1}:").unwrap();
-        let l_payload = self.next_temp();
-        let r_payload = self.next_temp();
-        writeln!(out, "  {l_payload} = extractvalue %Value {l_var}, 1").unwrap();
-        writeln!(out, "  {r_payload} = extractvalue %Value {r_var}, 1").unwrap();
-
-        let result = self.next_temp();
-        match op {
-            BinOp::Add => writeln!(out, "  {result} = add i64 {l_payload}, {r_payload}").unwrap(),
-            BinOp::Sub => writeln!(out, "  {result} = sub i64 {l_payload}, {r_payload}").unwrap(),
-            BinOp::Mul => writeln!(out, "  {result} = mul i64 {l_payload}, {r_payload}").unwrap(),
-            BinOp::Eq => {
-                writeln!(out, "  {result} = icmp eq i64 {l_payload}, {r_payload}").unwrap()
-            }
-            BinOp::Ne => {
-                writeln!(out, "  {result} = icmp ne i64 {l_payload}, {r_payload}").unwrap()
-            }
-            BinOp::Gt => {
-                writeln!(out, "  {result} = icmp sgt i64 {l_payload}, {r_payload}").unwrap()
-            }
-            BinOp::Lt => {
-                writeln!(out, "  {result} = icmp slt i64 {l_payload}, {r_payload}").unwrap()
-            }
-            BinOp::Ge => {
-                writeln!(out, "  {result} = icmp sge i64 {l_payload}, {r_payload}").unwrap()
-            }
-            BinOp::Le => {
-                writeln!(out, "  {result} = icmp sle i64 {l_payload}, {r_payload}").unwrap()
-            }
-            BinOp::Div => {
-                writeln!(out, "  br label %{l3}").unwrap();
-                writeln!(out, "  unreachable").unwrap();
-            }
-            BinOp::Mod => {
-                writeln!(out, "  br label %{l5}").unwrap();
-                writeln!(out, "  unreachable").unwrap();
-            }
-            _ => {}
-        };
-
-        let is_cmp = matches!(
-            op,
-            BinOp::Eq | BinOp::Ne | BinOp::Gt | BinOp::Lt | BinOp::Ge | BinOp::Le
-        );
-        let tag = if is_cmp { 2 } else { 0 };
-        if is_cmp {
-            let result_ext = self.next_temp();
-            writeln!(out, "  {result_ext} = zext i1 {result} to i64").unwrap();
-            let ct1 = self.next_temp();
-            let ct2 = self.next_temp();
-            writeln!(out, "  {ct1} = insertvalue %Value undef, i8 {tag}, 0").unwrap();
-            writeln!(
-                out,
-                "  {ct2} = insertvalue %Value {ct1}, i64 {result_ext}, 1"
-            )
-            .unwrap();
-            writeln!(out, "  store %Value {ct2}, %Value* %{result_slot}").unwrap();
-            writeln!(out, "  br label %{merge}").unwrap();
-        } else if !matches!(op, BinOp::Div | BinOp::Mod) {
-            let ct1 = self.next_temp();
-            let ct2 = self.next_temp();
-            writeln!(out, "  {ct1} = insertvalue %Value undef, i8 {tag}, 0").unwrap();
-            writeln!(out, "  {ct2} = insertvalue %Value {ct1}, i64 {result}, 1").unwrap();
-            writeln!(out, "  store %Value {ct2}, %Value* %{result_slot}").unwrap();
-            writeln!(out, "  br label %{merge}").unwrap();
+            self.set_var_type(target, LipType::Unknown);
         }
 
-        writeln!(out, "{l3}:").unwrap();
-        let ld = self.next_temp();
-        let rd = self.next_temp();
-        let rd2 = self.next_temp();
-        let rb = self.next_temp();
-        writeln!(out, "  {ld} = sitofp i64 {l_payload} to double").unwrap();
-        writeln!(out, "  {rd} = sitofp i64 {r_payload} to double").unwrap();
-        writeln!(out, "  {rd2} = fdiv double {ld}, {rd}").unwrap();
-        writeln!(out, "  {rb} = bitcast double {rd2} to i64").unwrap();
-        let dt1 = self.next_temp();
-        let dt2 = self.next_temp();
-        writeln!(out, "  {dt1} = insertvalue %Value undef, i8 1, 0").unwrap();
-        writeln!(out, "  {dt2} = insertvalue %Value {dt1}, i64 {rb}, 1").unwrap();
-        writeln!(out, "  store %Value {dt2}, %Value* %{result_slot}").unwrap();
-        writeln!(out, "  br label %{merge}").unwrap();
-
-        writeln!(out, "{l2}:").unwrap();
-        let ld_ = self.next_temp();
-        let rd_ = self.next_temp();
-        let bd = self.next_temp();
-        writeln!(out, "  {ld_} = icmp eq i8 {l_tag}, 1").unwrap();
-        writeln!(out, "  {rd_} = icmp eq i8 {r_tag}, 1").unwrap();
-        writeln!(out, "  {bd} = and i1 {ld_}, {rd_}").unwrap();
-        writeln!(out, "  br i1 {bd}, label %{ldec_path}, label %{l4}").unwrap();
-
-        writeln!(out, "{ldec_path}:").unwrap();
-        match op {
-            BinOp::Div | BinOp::Mod => {
-                let ct2 = self.next_temp();
-                writeln!(out, "  {ct2} = insertvalue %Value undef, i8 2, 0").unwrap();
-                writeln!(out, "  {ct2} = insertvalue %Value {ct2}, i64 0, 1").unwrap();
-                writeln!(out, "  store %Value {ct2}, %Value* %{result_slot}").unwrap();
-                writeln!(out, "  br label %{merge}").unwrap();
-                return Ok((out.clone(), ct2));
-            }
-            _ => {
-                let ldp = self.next_temp();
-                let rdp = self.next_temp();
-                let ldbl = self.next_temp();
-                let rdbl = self.next_temp();
-                let rres = self.next_temp();
-                writeln!(out, "  {ldp} = extractvalue %Value {l_var}, 1").unwrap();
-                writeln!(out, "  {rdp} = extractvalue %Value {r_var}, 1").unwrap();
-                writeln!(out, "  {ldbl} = bitcast i64 {ldp} to double").unwrap();
-                writeln!(out, "  {rdbl} = bitcast i64 {rdp} to double").unwrap();
-                match op {
-                    BinOp::Add => writeln!(out, "  {rres} = fadd double {ldbl}, {rdbl}").unwrap(),
-                    BinOp::Sub => writeln!(out, "  {rres} = fsub double {ldbl}, {rdbl}").unwrap(),
-                    BinOp::Mul => writeln!(out, "  {rres} = fmul double {ldbl}, {rdbl}").unwrap(),
-                    BinOp::Eq => {
-                        writeln!(out, "  {rres} = fcmp oeq double {ldbl}, {rdbl}").unwrap()
-                    }
-                    BinOp::Ne => {
-                        writeln!(out, "  {rres} = fcmp une double {ldbl}, {rdbl}").unwrap()
-                    }
-                    BinOp::Gt => {
-                        writeln!(out, "  {rres} = fcmp ogt double {ldbl}, {rdbl}").unwrap()
-                    }
-                    BinOp::Lt => {
-                        writeln!(out, "  {rres} = fcmp olt double {ldbl}, {rdbl}").unwrap()
-                    }
-                    BinOp::Ge => {
-                        writeln!(out, "  {rres} = fcmp oge double {ldbl}, {rdbl}").unwrap()
-                    }
-                    BinOp::Le => {
-                        writeln!(out, "  {rres} = fcmp ole double {ldbl}, {rdbl}").unwrap()
-                    }
-                    _ => {}
-                }
-                let isc = matches!(
-                    op,
-                    BinOp::Eq | BinOp::Ne | BinOp::Gt | BinOp::Lt | BinOp::Ge | BinOp::Le
-                );
-                let ct1 = self.next_temp();
-                let ct2 = self.next_temp();
-                if isc {
-                    let re = self.next_temp();
-                    writeln!(out, "  {re} = zext i1 {rres} to i64").unwrap();
-                    writeln!(out, "  {ct1} = insertvalue %Value undef, i8 2, 0").unwrap();
-                    writeln!(out, "  {ct2} = insertvalue %Value {ct1}, i64 {re}, 1").unwrap();
-                } else {
-                    let rb2 = self.next_temp();
-                    writeln!(out, "  {rb2} = bitcast double {rres} to i64").unwrap();
-                    writeln!(out, "  {ct1} = insertvalue %Value undef, i8 1, 0").unwrap();
-                    writeln!(out, "  {ct2} = insertvalue %Value {ct1}, i64 {rb2}, 1").unwrap();
-                }
-                writeln!(out, "  store %Value {ct2}, %Value* %{result_slot}").unwrap();
-                writeln!(out, "  br label %{merge}").unwrap();
-                ();
-            }
+        self.loop_stack.push((inc_lbl.clone(), exit_lbl.clone()));
+        for s in body {
+            self.emit_stmt(s, out)?;
         }
-
-        // l4: mixed int/decimal path
-        let _ = writeln!(out, "{l4}:");
-        let l_is_int_m = self.next_temp();
-        writeln!(out, "  {l_is_int_m} = icmp eq i8 {l_tag}, 0").unwrap();
-        // Extract payloads
-        let l_payload_m = self.next_temp();
-        let r_payload_m = self.next_temp();
-        writeln!(out, "  {l_payload_m} = extractvalue %Value {l_var}, 1").unwrap();
-        writeln!(out, "  {r_payload_m} = extractvalue %Value {r_var}, 1").unwrap();
-        // Convert int operand with sitofp, decimal operand with bitcast
-        let l_sitofp = self.next_temp();
-        let l_bitcast = self.next_temp();
-        let r_sitofp = self.next_temp();
-        let r_bitcast = self.next_temp();
-        writeln!(out, "  {l_sitofp} = sitofp i64 {l_payload_m} to double").unwrap();
-        writeln!(out, "  {l_bitcast} = bitcast i64 {l_payload_m} to double").unwrap();
-        writeln!(out, "  {r_sitofp} = sitofp i64 {r_payload_m} to double").unwrap();
-        writeln!(out, "  {r_bitcast} = bitcast i64 {r_payload_m} to double").unwrap();
-        // Select: if left is int, left=sitofp(left), right=bitcast(right); else left=bitcast(left), right=sitofp(right)
-        let l_dbl_m = self.next_temp();
-        let r_dbl_m = self.next_temp();
-        writeln!(
-            out,
-            "  {l_dbl_m} = select i1 {l_is_int_m}, double {l_sitofp}, double {l_bitcast}"
-        )
-        .unwrap();
-        writeln!(
-            out,
-            "  {r_dbl_m} = select i1 {l_is_int_m}, double {r_bitcast}, double {r_sitofp}"
-        )
-        .unwrap();
-        let result_m = self.next_temp();
-        match op {
-            BinOp::Add => writeln!(out, "  {result_m} = fadd double {l_dbl_m}, {r_dbl_m}").unwrap(),
-            BinOp::Sub => writeln!(out, "  {result_m} = fsub double {l_dbl_m}, {r_dbl_m}").unwrap(),
-            BinOp::Mul => writeln!(out, "  {result_m} = fmul double {l_dbl_m}, {r_dbl_m}").unwrap(),
-            BinOp::Div => writeln!(out, "  {result_m} = fdiv double {l_dbl_m}, {r_dbl_m}").unwrap(),
-            BinOp::Eq => {
-                writeln!(out, "  {result_m} = fcmp oeq double {l_dbl_m}, {r_dbl_m}").unwrap()
-            }
-            BinOp::Ne => {
-                writeln!(out, "  {result_m} = fcmp une double {l_dbl_m}, {r_dbl_m}").unwrap()
-            }
-            BinOp::Gt => {
-                writeln!(out, "  {result_m} = fcmp ogt double {l_dbl_m}, {r_dbl_m}").unwrap()
-            }
-            BinOp::Lt => {
-                writeln!(out, "  {result_m} = fcmp olt double {l_dbl_m}, {r_dbl_m}").unwrap()
-            }
-            BinOp::Ge => {
-                writeln!(out, "  {result_m} = fcmp oge double {l_dbl_m}, {r_dbl_m}").unwrap()
-            }
-            BinOp::Le => {
-                writeln!(out, "  {result_m} = fcmp ole double {l_dbl_m}, {r_dbl_m}").unwrap()
-            }
-            _ => {}
-        };
-        let is_cmp_m = matches!(
-            op,
-            BinOp::Eq | BinOp::Ne | BinOp::Gt | BinOp::Lt | BinOp::Ge | BinOp::Le
-        );
-        let ct1_m = self.next_temp();
-        let ct2_m = self.next_temp();
-        if is_cmp_m {
-            let result_ext_m = self.next_temp();
-            writeln!(out, "  {result_ext_m} = zext i1 {result_m} to i64").unwrap();
-            writeln!(out, "  {ct1_m} = insertvalue %Value undef, i8 2, 0").unwrap();
-            writeln!(
-                out,
-                "  {ct2_m} = insertvalue %Value {ct1_m}, i64 {result_ext_m}, 1"
-            )
-            .unwrap();
-        } else {
-            let result_bits_m = self.next_temp();
-            writeln!(out, "  {result_bits_m} = bitcast double {result_m} to i64").unwrap();
-            writeln!(out, "  {ct1_m} = insertvalue %Value undef, i8 1, 0").unwrap();
-            writeln!(
-                out,
-                "  {ct2_m} = insertvalue %Value {ct1_m}, i64 {result_bits_m}, 1"
-            )
-            .unwrap();
+        self.loop_stack.pop();
+        let after_body = self.snapshot_types();
+        if !self.block_terminated {
+            self.terminate(out, &format!("br label %{inc_lbl}"));
         }
-        writeln!(out, "  store %Value {ct2_m}, %Value* %{result_slot}").unwrap();
-        writeln!(out, "  br label %{merge}").unwrap();
-
-        // l5: mod fallback (both int)
-        let _ = writeln!(out, "{l5}:");
-        let mod_result = self.next_temp();
-        writeln!(out, "  {mod_result} = srem i64 {l_payload}, {r_payload}").unwrap();
-        let mt1 = self.next_temp();
-        let mt2 = self.next_temp();
-        writeln!(out, "  {mt1} = insertvalue %Value undef, i8 0, 0").unwrap();
-        writeln!(
-            out,
-            "  {mt2} = insertvalue %Value {mt1}, i64 {mod_result}, 1"
-        )
-        .unwrap();
-        writeln!(out, "  store %Value {mt2}, %Value* %{result_slot}").unwrap();
-        writeln!(out, "  br label %{merge}").unwrap();
-
-        // merge: load result and return
-        let _ = writeln!(out, "{merge}:");
-        let final_val = self.next_temp();
-        writeln!(out, "  {final_val} = load %Value, %Value* %{result_slot}").unwrap();
-        Ok((out.clone(), final_val))
-    }
-    fn emit_short_circuit_and(
-        &mut self,
-        left: &Expr,
-        right: &Expr,
-    ) -> CodegenResult<(String, String)> {
-        let mut out = String::new();
-        let done = self.next_label();
-        let skip_right = self.next_label();
-        let result_slot = self.next_slot();
-        out.push_str(&format!(
-            "  %{result_slot} = alloca %Value
-"
-        ));
-
-        let (l_ir, l_var) = self.emit_expr(left)?;
-        out.push_str(&l_ir);
-        out.push_str(&format!(
-            "  store %Value {l_var}, %Value* %{result_slot}
-"
-        ));
-
-        let ct = self.next_temp();
-        let t_tag = self.next_temp();
-        let t_payload = self.next_temp();
-        out.push_str(&format!(
-            "  {t_tag} = extractvalue %Value {l_var}, 0
-"
-        ));
-        out.push_str(&format!(
-            "  {t_payload} = extractvalue %Value {l_var}, 1
-"
-        ));
-        let t_ptr = self.next_temp();
-        out.push_str(&format!(
-            "  {t_ptr} = call i8* @lip_value_from_struct(i8 {t_tag}, i64 {t_payload})
-"
-        ));
-        out.push_str(&format!(
-            "  {ct} = call i32 @lip_is_truthy(i8* {t_ptr})
-"
-        ));
-        let bt = self.next_temp();
-        out.push_str(&format!(
-            "  {bt} = icmp ne i32 {ct}, 0
-"
-        ));
-        out.push_str(&format!(
-            "  br i1 {bt}, label %{skip_right}, label %{done}
-"
-        ));
-
-        out.push_str(&format!(
-            "  {skip_right}:
-"
-        ));
-        let (r_ir, r_var) = self.emit_expr(right)?;
-        out.push_str(&r_ir);
-        out.push_str(&format!(
-            "  store %Value {r_var}, %Value* %{result_slot}
-"
-        ));
-        out.push_str(&format!(
-            "  br label %{done}
-"
-        ));
-
-        out.push_str(&format!(
-            "  {done}:
-"
-        ));
-        let t = self.next_temp();
-        out.push_str(&format!(
-            "  {t} = load %Value, %Value* %{result_slot}
-"
-        ));
-
-        Ok((out, t))
+        self.emit_label(out, &inc_lbl);
+        let cur_idx = self.next_temp();
+        let next_idx = self.next_temp();
+        writeln!(out, "  {cur_idx} = load i64, i64* %{idx_slot}").unwrap();
+        writeln!(out, "  {next_idx} = add i64 {cur_idx}, 1").unwrap();
+        writeln!(out, "  store i64 {next_idx}, i64* %{idx_slot}").unwrap();
+        self.terminate(out, &format!("br label %{loop_lbl}"));
+        self.emit_label(out, &exit_lbl);
+        // Release the held iterable reference and clear the slot so later
+        // function-exit cleanup (or loop re-entry) cannot double-release it.
+        let iter_end = self.next_temp();
+        writeln!(out, "  {iter_end} = load %Value, %Value* %{iter_slot}").unwrap();
+        self.emit_release(out, &iter_end);
+        let clear = self.emit_value_const(out, 3, 0);
+        writeln!(out, "  store %Value {clear}, %Value* %{iter_slot}").unwrap();
+        let mut after = Self::merge_type_maps(&[before_loop, after_body]);
+        for name in &assigned {
+            after.insert(name.clone(), LipType::Unknown);
+        }
+        after.insert(target.to_string(), LipType::Unknown);
+        self.var_types = after;
+        Ok(())
     }
 
-    fn emit_short_circuit_or(
-        &mut self,
-        left: &Expr,
-        right: &Expr,
-    ) -> CodegenResult<(String, String)> {
-        let mut out = String::new();
-        let done = self.next_label();
-        let skip_right = self.next_label();
-        let result_slot = self.next_slot();
-        out.push_str(&format!(
-            "  %{result_slot} = alloca %Value
-"
-        ));
-
-        let (l_ir, l_var) = self.emit_expr(left)?;
-        out.push_str(&l_ir);
-        out.push_str(&format!(
-            "  store %Value {l_var}, %Value* %{result_slot}
-"
-        ));
-
-        let ct = self.next_temp();
-        let t_tag = self.next_temp();
-        let t_payload = self.next_temp();
-        out.push_str(&format!(
-            "  {t_tag} = extractvalue %Value {l_var}, 0
-"
-        ));
-        out.push_str(&format!(
-            "  {t_payload} = extractvalue %Value {l_var}, 1
-"
-        ));
-        let t_ptr = self.next_temp();
-        out.push_str(&format!(
-            "  {t_ptr} = call i8* @lip_value_from_struct(i8 {t_tag}, i64 {t_payload})
-"
-        ));
-        out.push_str(&format!(
-            "  {ct} = call i32 @lip_is_truthy(i8* {t_ptr})
-"
-        ));
-        let bt = self.next_temp();
-        out.push_str(&format!(
-            "  {bt} = icmp ne i32 {ct}, 0
-"
-        ));
-        out.push_str(&format!(
-            "  br i1 {bt}, label %{done}, label %{skip_right}
-"
-        ));
-
-        out.push_str(&format!(
-            "  {skip_right}:
-"
-        ));
-        let (r_ir, r_var) = self.emit_expr(right)?;
-        out.push_str(&r_ir);
-        out.push_str(&format!(
-            "  store %Value {r_var}, %Value* %{result_slot}
-"
-        ));
-        out.push_str(&format!(
-            "  br label %{done}
-"
-        ));
-
-        out.push_str(&format!(
-            "  {done}:
-"
-        ));
-        let t = self.next_temp();
-        out.push_str(&format!(
-            "  {t} = load %Value, %Value* %{result_slot}
-"
-        ));
-
-        Ok((out, t))
+    fn emit_local_cleanup(&mut self, out: &mut String) {
+        let mut slots = self.local_slots.clone();
+        slots.extend(self.extra_slots.iter().cloned());
+        for slot in slots {
+            let v = self.next_temp();
+            writeln!(out, "  {v} = load %Value, %Value* %{slot}").unwrap();
+            self.emit_release(out, &v);
+        }
     }
 
-    fn emit_stmt(&mut self, stmt: &Statement) -> CodegenResult<String> {
-        let mut out = String::new();
+    fn emit_global_cleanup(&mut self, out: &mut String) {
+        let globals: Vec<String> = self.globals.iter().map(|(_, sym)| sym.clone()).collect();
+        for sym in globals {
+            let v = self.next_temp();
+            writeln!(out, "  {v} = load %Value, %Value* @{sym}").unwrap();
+            self.emit_release(out, &v);
+        }
+    }
+
+    // ---- Pre-scans ----
+
+    fn collect_globals_from_stmt(stmt: &Statement, out: &mut HashSet<String>) {
         match stmt {
-            Statement::Expr(expr) => {
-                let (ir, val) = self.emit_expr(expr)?;
-                out.push_str(&ir);
-                let p_tag = self.next_temp();
-                let p_payload = self.next_temp();
-                out.push_str(&format!(
-                    "  {p_tag} = extractvalue %Value {val}, 0
-"
-                ));
-                out.push_str(&format!(
-                    "  {p_payload} = extractvalue %Value {val}, 1
-"
-                ));
-                let p_ptr = self.next_temp();
-                out.push_str(&format!(
-                    "  {p_ptr} = call i8* @lip_value_from_struct(i8 {p_tag}, i64 {p_payload})
-"
-                ));
-                out.push_str(&format!(
-                    "  call void @lip_print(i8* {p_ptr})
-"
-                ));
-                out.push_str(
-                    "  call void @lip_println()
-",
-                );
+            Statement::Assign {
+                target: AssignTarget::Var(name),
+                ..
+            } => {
+                out.insert(name.clone());
             }
-            Statement::Print { args } => {
-                for arg in args {
-                    let (ir, val) = self.emit_expr(arg)?;
-                    out.push_str(&ir);
-                    let p_tag = self.next_temp();
-                    let p_payload = self.next_temp();
-                    out.push_str(&format!(
-                        "  {p_tag} = extractvalue %Value {val}, 0
-"
-                    ));
-                    out.push_str(&format!(
-                        "  {p_payload} = extractvalue %Value {val}, 1
-"
-                    ));
-                    let p_ptr = self.next_temp();
-                    out.push_str(&format!(
-                        "  {p_ptr} = call i8* @lip_value_from_struct(i8 {p_tag}, i64 {p_payload})
-"
-                    ));
-                    out.push_str(&format!(
-                        "  call void @lip_print(i8* {p_ptr})
-"
-                    ));
-                }
-                out.push_str(
-                    "  call void @lip_println()
-",
-                );
-            }
-
-            Statement::Assign { target, value } => {
-                let (ir, val) = self.emit_expr(value)?;
-                out.push_str(&ir);
-                match target {
-                    AssignTarget::Var(name) => {
-                        let slot = self.vars.get(name).cloned().unwrap_or_else(|| {
-                            let s = self.next_slot();
-                            self.vars.insert(name.to_string(), s.clone());
-                            s
-                        });
-                        if !self.vars_allocated.contains(name) {
-                            out.push_str(&format!(
-                                "  %{slot} = alloca %Value
-"
-                            ));
-                            self.vars_allocated.insert(name.to_string());
-                        }
-                        if self.vars_initialized.contains(name) {
-                            let old_val = self.next_temp();
-                            out.push_str(&format!(
-                                "  {old_val} = load %Value, %Value* %{slot}
-"
-                            ));
-                            let r_tag = self.next_temp();
-                            let r_payload = self.next_temp();
-                            out.push_str(&format!(
-                                "  {r_tag} = extractvalue %Value {old_val}, 0
-"
-                            ));
-                            out.push_str(&format!(
-                                "  {r_payload} = extractvalue %Value {old_val}, 1
-"
-                            ));
-                            let r_ptr = self.next_temp();
-                            out.push_str(&format!("  {r_ptr} = call i8* @lip_value_from_struct(i8 {r_tag}, i64 {r_payload})
-"));
-                            out.push_str(&format!("  call void @lip_release(i8* {r_ptr})\n"));
-                        }
-                        out.push_str(&format!(
-                            "  store %Value {val}, %Value* %{slot}
-"
-                        ));
-                        self.vars_initialized.insert(name.to_string());
-                        self.vars_types
-                            .insert(name.to_string(), self.expr_type(value));
-                        self.vars_unstable.insert(name.to_string());
-                    }
-                    _ => {
-                        return Err(Diagnostic::error(
-                            "item/slice assignment not yet codegenned".to_string(),
-                            Location::unknown(),
-                        ))
-                    }
+            Statement::For { target, body, .. } => {
+                out.insert(target.clone());
+                for s in body {
+                    Self::collect_globals_from_stmt(s, out);
                 }
             }
-
             Statement::If { branches, orelse } => {
-                let merge = self.next_label();
-                let fallthrough = self.next_label();
-                let last = branches.len() - 1;
-                for (i, (cond, body)) in branches.iter().enumerate() {
-                    let then_label = self.next_label();
-                    let next_label = if i < last {
-                        self.next_label()
-                    } else {
-                        fallthrough.clone()
-                    };
-                    let (cond_ir, cond_var) = self.emit_expr(cond)?;
-                    out.push_str(&cond_ir);
-                    let ct = self.next_temp();
-                    let t_tag = self.next_temp();
-                    let t_payload = self.next_temp();
-                    out.push_str(&format!(
-                        "  {t_tag} = extractvalue %Value {cond_var}, 0
-"
-                    ));
-                    out.push_str(&format!(
-                        "  {t_payload} = extractvalue %Value {cond_var}, 1
-"
-                    ));
-                    let t_ptr = self.next_temp();
-                    out.push_str(&format!(
-                        "  {t_ptr} = call i8* @lip_value_from_struct(i8 {t_tag}, i64 {t_payload})
-"
-                    ));
-                    out.push_str(&format!(
-                        "  {ct} = call i32 @lip_is_truthy(i8* {t_ptr})
-"
-                    ));
-                    let bt = self.next_temp();
-                    out.push_str(&format!(
-                        "  {bt} = icmp ne i32 {ct}, 0
-"
-                    ));
-                    out.push_str(&format!(
-                        "  br i1 {bt}, label %{then_label}, label %{next_label}\n"
-                    ));
-                    out.push_str(&self.emit_label(&then_label));
+                for (_, body) in branches {
                     for s in body {
-                        out.push_str(&self.emit_stmt(s)?);
-                    }
-                    if !self.block_terminated {
-                        out.push_str(&self.emit_terminator(&format!("br label %{merge}")));
-                    }
-                    out.push_str(&self.emit_label(&next_label));
-                }
-                if let Some(o) = orelse {
-                    for s in o {
-                        out.push_str(&self.emit_stmt(s)?);
-                    }
-                    if !self.block_terminated {
-                        out.push_str(&self.emit_terminator(&format!("br label %{merge}")));
+                        Self::collect_globals_from_stmt(s, out);
                     }
                 }
-                out.push_str(&self.emit_label(&merge));
+                if let Some(body) = orelse {
+                    for s in body {
+                        Self::collect_globals_from_stmt(s, out);
+                    }
+                }
             }
-
-            Statement::While { condition, body } => {
-                let loop_label = self.next_label();
-                let exit_label = self.next_label();
-                out.push_str(&self.emit_terminator(&format!("br label %{loop_label}")));
-                out.push_str(&self.emit_label(&loop_label));
-                let (cond_ir, cond_var) = self.emit_expr(condition)?;
-                out.push_str(&cond_ir);
-                let ct = self.next_temp();
-                let t_tag = self.next_temp();
-                let t_payload = self.next_temp();
-                out.push_str(&format!(
-                    "  {t_tag} = extractvalue %Value {cond_var}, 0
-"
-                ));
-                out.push_str(&format!(
-                    "  {t_payload} = extractvalue %Value {cond_var}, 1
-"
-                ));
-                let t_ptr = self.next_temp();
-                out.push_str(&format!(
-                    "  {t_ptr} = call i8* @lip_value_from_struct(i8 {t_tag}, i64 {t_payload})
-"
-                ));
-                out.push_str(&format!(
-                    "  {ct} = call i32 @lip_is_truthy(i8* {t_ptr})
-"
-                ));
-                let bt = self.next_temp();
-                out.push_str(&format!(
-                    "  {bt} = icmp ne i32 {ct}, 0
-"
-                ));
-                let body_label = self.next_label();
-                out.push_str(&format!(
-                    "  br i1 {bt}, label %{body_label}, label %{exit_label}\n"
-                ));
-                self.block_terminated = true;
-                out.push_str(&self.emit_label(&body_label));
+            Statement::While { body, .. } => {
                 for s in body {
-                    out.push_str(&self.emit_stmt(s)?);
-                }
-                if !self.block_terminated {
-                    out.push_str(&self.emit_terminator(&format!("br label %{loop_label}")));
-                }
-                out.push_str(&self.emit_label(&exit_label));
-            }
-
-            Statement::For {
-                target,
-                iterable,
-                body,
-            } => {
-                let stop = match iterable {
-                    Expr::Call { func, args }
-                        if matches!(func.as_ref(), Expr::Var(n) if n == "range")
-                            && args.len() == 1 =>
-                    {
-                        args[0].clone()
-                    }
-                    _ => {
-                        return Err(Diagnostic::error(
-                            "for loop only supports range() for now".to_string(),
-                            Location::unknown(),
-                        ))
-                    }
-                };
-                let use_native_counter = self.can_use_native_loop_counter(body);
-                let loop_label = self.next_label();
-                let exit_label = self.next_label();
-
-                if use_native_counter {
-                    let counter_slot = self.next_slot();
-                    self.vars
-                        .insert(format!("__for_counter_{target}"), counter_slot.clone());
-                    let target_slot = self.next_slot();
-                    self.vars.insert(target.clone(), target_slot.clone());
-                    out.push_str(&format!("  %{counter_slot} = alloca i64\n"));
-                    out.push_str(&format!("  %{target_slot} = alloca %Value\n"));
-                    self.vars_allocated
-                        .insert(format!("__for_counter_{target}"));
-                    self.vars_allocated.insert(target.clone());
-                    out.push_str(&format!("  store i64 0, i64* %{counter_slot}\n"));
-                    out.push_str(&format!("  store %Value undef, %Value* %{target_slot}\n"));
-                    let (stop_ir, stop_var) = self.emit_expr(&stop)?;
-                    out.push_str(&stop_ir);
-                    let stop_tag = self.next_temp();
-                    let stop_payload = self.next_temp();
-                    out.push_str(&format!(
-                        "  {stop_tag} = extractvalue %Value {stop_var}, 0\n"
-                    ));
-                    out.push_str(&format!(
-                        "  {stop_payload} = extractvalue %Value {stop_var}, 1\n"
-                    ));
-                    let stop_ptr = self.next_temp();
-                    out.push_str(&format!("  {stop_ptr} = call i8* @lip_value_from_struct(i8 {stop_tag}, i64 {stop_payload})\n"));
-                    let stop_i64 = self.next_temp();
-                    out.push_str(&format!(
-                        "  {stop_i64} = call i64 @lip_value_extract_payload(i8* {stop_ptr})\n"
-                    ));
-                    out.push_str(&self.emit_terminator(&format!("br label %{loop_label}")));
-                    out.push_str(&self.emit_label(&loop_label));
-                    let curr_i64 = self.next_temp();
-                    out.push_str(&format!("  {curr_i64} = load i64, i64* %{counter_slot}\n"));
-                    let cmp = self.next_temp();
-                    out.push_str(&format!("  {cmp} = icmp slt i64 {curr_i64}, {stop_i64}\n"));
-                    let body_label = self.next_label();
-                    out.push_str(&format!(
-                        "  br i1 {cmp}, label %{body_label}, label %{exit_label}\n"
-                    ));
-                    self.block_terminated = true;
-                    out.push_str(&self.emit_label(&body_label));
-                    let curr_val_tag = self.next_temp();
-                    let curr_val = self.next_temp();
-                    out.push_str(&format!(
-                        "  {curr_val_tag} = insertvalue %Value undef, i8 0, 0\n"
-                    ));
-                    out.push_str(&format!(
-                        "  {curr_val} = insertvalue %Value {curr_val_tag}, i64 {curr_i64}, 1\n"
-                    ));
-                    out.push_str(&format!(
-                        "  store %Value {curr_val}, %Value* %{target_slot}\n"
-                    ));
-                    self.vars_types.insert(target.clone(), LipType::Int);
-                    for s in body {
-                        out.push_str(&self.emit_stmt(s)?);
-                    }
-                    let next_i64 = self.next_temp();
-                    out.push_str(&format!("  {next_i64} = add i64 {curr_i64}, 1\n"));
-                    out.push_str(&format!("  store i64 {next_i64}, i64* %{counter_slot}\n"));
-                    if !self.block_terminated {
-                        out.push_str(&self.emit_terminator(&format!("br label %{loop_label}")));
-                    }
-                    out.push_str(&self.emit_label(&exit_label));
-                } else {
-                    // Fall back to generic %Value-based loop
-                    let counter_slot = self.next_slot();
-                    self.vars
-                        .insert(format!("__for_counter_{target}"), counter_slot.clone());
-                    let target_slot = self.next_slot();
-                    self.vars.insert(target.clone(), target_slot.clone());
-                    out.push_str(&format!(
-                        "  %{counter_slot} = alloca %Value
-"
-                    ));
-                    out.push_str(&format!(
-                        "  %{target_slot} = alloca %Value
-"
-                    ));
-                    self.vars_allocated
-                        .insert(format!("__for_counter_{target}"));
-                    self.vars_allocated.insert(target.clone());
-                    // Fall back to generic %Value-based loop
-                    let zero_t1 = self.next_temp();
-                    let zero_t2 = self.next_temp();
-                    out.push_str(&format!(
-                        "  {zero_t1} = insertvalue %Value undef, i8 0, 0\n"
-                    ));
-                    out.push_str(&format!(
-                        "  {zero_t2} = insertvalue %Value {zero_t1}, i64 0, 1\n"
-                    ));
-                    out.push_str(&format!(
-                        "  store %Value {zero_t2}, %Value* %{counter_slot}\n"
-                    ));
-                    let (stop_ir, stop_var) = self.emit_expr(&stop)?;
-                    out.push_str(&stop_ir);
-                    out.push_str(&self.emit_terminator(&format!("br label %{loop_label}")));
-                    out.push_str(&self.emit_label(&loop_label));
-                    let curr = self.next_temp();
-                    out.push_str(&format!(
-                        "  {curr} = load %Value, %Value* %{counter_slot}\n"
-                    ));
-                    let curr_tag = self.next_temp();
-                    let curr_payload = self.next_temp();
-                    out.push_str(&format!("  {curr_tag} = extractvalue %Value {curr}, 0\n"));
-                    out.push_str(&format!(
-                        "  {curr_payload} = extractvalue %Value {curr}, 1\n"
-                    ));
-                    let curr_ptr = self.next_temp();
-                    out.push_str(&format!("  {curr_ptr} = call i8* @lip_value_from_struct(i8 {curr_tag}, i64 {curr_payload})\n"));
-                    let s_tag = self.next_temp();
-                    let s_payload = self.next_temp();
-                    out.push_str(&format!("  {s_tag} = extractvalue %Value {stop_var}, 0\n"));
-                    out.push_str(&format!(
-                        "  {s_payload} = extractvalue %Value {stop_var}, 1\n"
-                    ));
-                    let s_ptr = self.next_temp();
-                    out.push_str(&format!("  {s_ptr} = call i8* @lip_value_from_struct(i8 {s_tag}, i64 {s_payload})\n"));
-                    let cmp = self.next_temp();
-                    out.push_str(&format!(
-                        "  {cmp} = call i8* @lip_lt(i8* {curr_ptr}, i8* {s_ptr})\n"
-                    ));
-                    let ct_tag = self.next_temp();
-                    let ct_payload = self.next_temp();
-                    out.push_str(&format!(
-                        "  {ct_tag} = call i8 @lip_value_extract_tag(i8* {cmp})\n"
-                    ));
-                    out.push_str(&format!(
-                        "  {ct_payload} = call i64 @lip_value_extract_payload(i8* {cmp})\n"
-                    ));
-                    let ct1 = self.next_temp();
-                    let cmp_val = self.next_temp();
-                    out.push_str(&format!(
-                        "  {ct1} = insertvalue %Value undef, i8 {ct_tag}, 0\n"
-                    ));
-                    out.push_str(&format!(
-                        "  {cmp_val} = insertvalue %Value {ct1}, i64 {ct_payload}, 1\n"
-                    ));
-                    let ct = self.next_temp();
-                    let t_tag = self.next_temp();
-                    let t_payload = self.next_temp();
-                    out.push_str(&format!("  {t_tag} = extractvalue %Value {cmp_val}, 0\n"));
-                    out.push_str(&format!(
-                        "  {t_payload} = extractvalue %Value {cmp_val}, 1\n"
-                    ));
-                    let t_ptr = self.next_temp();
-                    out.push_str(&format!("  {t_ptr} = call i8* @lip_value_from_struct(i8 {t_tag}, i64 {t_payload})\n"));
-                    out.push_str(&format!("  {ct} = call i32 @lip_is_truthy(i8* {t_ptr})\n"));
-                    let bt = self.next_temp();
-                    out.push_str(&format!("  {bt} = icmp ne i32 {ct}, 0\n"));
-                    let body_label = self.next_label();
-                    out.push_str(&format!(
-                        "  br i1 {bt}, label %{body_label}, label %{exit_label}\n"
-                    ));
-                    self.block_terminated = true;
-                    out.push_str(&self.emit_label(&body_label));
-                    out.push_str(&format!("  store %Value {curr}, %Value* %{target_slot}\n"));
-                    for s in body {
-                        out.push_str(&self.emit_stmt(s)?);
-                    }
-
-                    let one_t1 = self.next_temp();
-                    let one_t2 = self.next_temp();
-                    out.push_str(&format!("  {one_t1} = insertvalue %Value undef, i8 0, 0\n"));
-                    out.push_str(&format!(
-                        "  {one_t2} = insertvalue %Value {one_t1}, i64 1, 1\n"
-                    ));
-                    let one = one_t2;
-                    let _next_val = self.next_temp();
-                    let n_tag = self.next_temp();
-                    let n_payload = self.next_temp();
-                    out.push_str(&format!("  {n_tag} = extractvalue %Value {curr}, 0\n"));
-                    out.push_str(&format!("  {n_payload} = extractvalue %Value {curr}, 1\n"));
-                    let n_ptr = self.next_temp();
-                    out.push_str(&format!("  {n_ptr} = call i8* @lip_value_from_struct(i8 {n_tag}, i64 {n_payload})\n"));
-                    let o_tag = self.next_temp();
-                    let o_payload = self.next_temp();
-                    out.push_str(&format!("  {o_tag} = extractvalue %Value {one}, 0\n"));
-                    out.push_str(&format!("  {o_payload} = extractvalue %Value {one}, 1\n"));
-                    let o_ptr = self.next_temp();
-                    out.push_str(&format!("  {o_ptr} = call i8* @lip_value_from_struct(i8 {o_tag}, i64 {o_payload})\n"));
-                    let next_val2 = self.next_temp();
-                    out.push_str(&format!(
-                        "  {next_val2} = call i8* @lip_add(i8* {n_ptr}, i8* {o_ptr})\n"
-                    ));
-                    let nt_tag = self.next_temp();
-                    let nt_payload = self.next_temp();
-                    out.push_str(&format!(
-                        "  {nt_tag} = call i8 @lip_value_extract_tag(i8* {next_val2})\n"
-                    ));
-                    out.push_str(&format!(
-                        "  {nt_payload} = call i64 @lip_value_extract_payload(i8* {next_val2})\n"
-                    ));
-                    let nt1 = self.next_temp();
-                    let next_val3 = self.next_temp();
-                    out.push_str(&format!(
-                        "  {nt1} = insertvalue %Value undef, i8 {nt_tag}, 0\n"
-                    ));
-                    out.push_str(&format!(
-                        "  {next_val3} = insertvalue %Value {nt1}, i64 {nt_payload}, 1\n"
-                    ));
-                    out.push_str(&format!(
-                        "  store %Value {next_val3}, %Value* %{counter_slot}\n"
-                    ));
-                    if !self.block_terminated {
-                        out.push_str(&self.emit_terminator(&format!("br label %{loop_label}")));
-                    }
-                    out.push_str(&self.emit_label(&exit_label));
+                    Self::collect_globals_from_stmt(s, out);
                 }
             }
-            Statement::FuncDef {
-                name,
-                params,
-                defaults: _,
+            Statement::Try {
                 body,
+                handlers,
+                orelse,
+                finally,
             } => {
-                let saved_vars = std::mem::take(&mut self.vars);
-                let saved_allocated = std::mem::take(&mut self.vars_allocated);
-                let saved_initialized = std::mem::take(&mut self.vars_initialized);
-                let saved_func = self.current_func.clone();
-                let saved_terminated = self.block_terminated;
-                self.current_func = Some(name.clone());
-                self.block_terminated = false;
-
-                self.declared_functions.push((name.clone(), Vec::new()));
-
-                let param_decls: Vec<String> = params
-                    .iter()
-                    .enumerate()
-                    .map(|(i, _)| format!("%Value %arg{i}"))
-                    .collect();
-                let mut body_ir = String::new();
-                body_ir.push_str(&format!(
-                    "define %Value @{name}({params}) {{
-",
-                    name = name,
-                    params = param_decls.join(", ")
-                ));
-                body_ir.push_str(
-                    "entry:
-",
-                );
-
-                for (i, param) in params.iter().enumerate() {
-                    let slot = self.next_slot();
-                    self.vars.insert(param.clone(), slot.clone());
-                    body_ir.push_str(&format!(
-                        "  %{slot} = alloca %Value
-"
-                    ));
-                    body_ir.push_str(&format!("  store %Value %arg{i}, %Value* %{slot}\n"));
-                    self.vars_allocated.insert(param.clone());
-                }
-
                 for s in body {
-                    body_ir.push_str(&self.emit_stmt(s)?);
+                    Self::collect_globals_from_stmt(s, out);
                 }
-
-                let has_ret = body.iter().any(|s| matches!(s, Statement::Return { .. }));
-                if !has_ret {
-                    let none_val = self.next_temp();
-                    body_ir.push_str(&format!("  {none_val} = call i8* @lip_value_none()\n"));
-                    body_ir.push_str(&format!("  ret %Value {none_val}\n"));
-                }
-
-                body_ir.push_str("}\n");
-                self.emitted_functions.push(body_ir);
-
-                self.vars = saved_vars;
-                self.vars_allocated = saved_allocated;
-                self.vars_initialized = saved_initialized;
-                self.current_func = saved_func;
-                self.block_terminated = saved_terminated;
-            }
-
-            Statement::Return { value } => {
-                let (ir, val) = match value {
-                    Some(v) => self.emit_expr(v)?,
-                    None => {
-                        let t = self.next_temp();
-                        out.push_str(&format!("  {t} = call i8* @lip_value_none()\n"));
-                        (String::new(), t)
+                for (_, _, b) in handlers {
+                    for s in b {
+                        Self::collect_globals_from_stmt(s, out);
                     }
-                };
-                out.push_str(&ir);
-                out.push_str(&self.emit_terminator(&format!("ret %Value {val}")));
+                }
+                if let Some(b) = orelse {
+                    for s in b {
+                        Self::collect_globals_from_stmt(s, out);
+                    }
+                }
+                if let Some(b) = finally {
+                    for s in b {
+                        Self::collect_globals_from_stmt(s, out);
+                    }
+                }
             }
-            Statement::Break | Statement::Continue => {}
-            _ => {
-                return Err(Diagnostic::error(
-                    "statement not yet codegenned".to_string(),
-                    Location::unknown(),
-                ))
+            Statement::FuncDef { body, .. } => {
+                // Assignments inside functions are local; only `global` names
+                // refer to module globals.
+                for s in body {
+                    Self::collect_global_decls(s, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_global_decls(stmt: &Statement, out: &mut HashSet<String>) {
+        match stmt {
+            Statement::Global { names } => {
+                for n in names {
+                    out.insert(n.clone());
+                }
+            }
+            Statement::If { branches, orelse } => {
+                for (_, body) in branches {
+                    for s in body {
+                        Self::collect_global_decls(s, out);
+                    }
+                }
+                if let Some(body) = orelse {
+                    for s in body {
+                        Self::collect_global_decls(s, out);
+                    }
+                }
+            }
+            Statement::While { body, .. } | Statement::For { body, .. } => {
+                for s in body {
+                    Self::collect_global_decls(s, out);
+                }
+            }
+            Statement::Try {
+                body,
+                handlers,
+                orelse,
+                finally,
+            } => {
+                for s in body {
+                    Self::collect_global_decls(s, out);
+                }
+                for (_, _, b) in handlers {
+                    for s in b {
+                        Self::collect_global_decls(s, out);
+                    }
+                }
+                if let Some(b) = orelse {
+                    for s in b {
+                        Self::collect_global_decls(s, out);
+                    }
+                }
+                if let Some(b) = finally {
+                    for s in b {
+                        Self::collect_global_decls(s, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_local_decls(
+        stmts: &[Statement],
+        out: &mut HashSet<String>,
+        global_decls: &HashSet<String>,
+    ) {
+        for stmt in stmts {
+            match stmt {
+                Statement::Assign {
+                    target: AssignTarget::Var(name),
+                    ..
+                } => {
+                    if !global_decls.contains(name) {
+                        out.insert(name.clone());
+                    }
+                }
+                Statement::For { target, body, .. } => {
+                    if !global_decls.contains(target) {
+                        out.insert(target.clone());
+                    }
+                    Self::collect_local_decls(body, out, global_decls);
+                }
+                Statement::If { branches, orelse } => {
+                    for (_, body) in branches {
+                        Self::collect_local_decls(body, out, global_decls);
+                    }
+                    if let Some(body) = orelse {
+                        Self::collect_local_decls(body, out, global_decls);
+                    }
+                }
+                Statement::While { body, .. } => {
+                    Self::collect_local_decls(body, out, global_decls);
+                }
+                Statement::Try {
+                    body,
+                    handlers,
+                    orelse,
+                    finally,
+                } => {
+                    Self::collect_local_decls(body, out, global_decls);
+                    for (_, var, b) in handlers {
+                        if let Some(v) = var {
+                            if !global_decls.contains(v) {
+                                out.insert(v.clone());
+                            }
+                        }
+                        Self::collect_local_decls(b, out, global_decls);
+                    }
+                    if let Some(b) = orelse {
+                        Self::collect_local_decls(b, out, global_decls);
+                    }
+                    if let Some(b) = finally {
+                        Self::collect_local_decls(b, out, global_decls);
+                    }
+                }
+                Statement::FuncDef { .. } => {}
+                _ => {}
             }
         }
-        Ok(out)
+    }
+
+    fn collect_global_decls_from_stmts(stmts: &[Statement]) -> HashSet<String> {
+        let mut out = HashSet::new();
+        for s in stmts {
+            Self::collect_global_decls(s, &mut out);
+        }
+        out
+    }
+
+    // ---- Function generation ----
+
+    fn generate_function(&mut self, sig: &FuncSig, body: &[Statement]) -> CodegenResult<()> {
+        let name = sig.name.clone();
+        let is_init = name.starts_with("__module_init_");
+        let saved_vars = std::mem::take(&mut self.vars);
+        let saved_locals = std::mem::take(&mut self.local_names);
+        let saved_slots = std::mem::take(&mut self.local_slots);
+        let saved_extra_slots = std::mem::take(&mut self.extra_slots);
+        let saved_types = std::mem::take(&mut self.var_types);
+        let saved_prologue = std::mem::take(&mut self.prologue);
+        let saved_terminated = self.block_terminated;
+        let saved_loops = std::mem::take(&mut self.loop_stack);
+        let saved_func = self.current_func.take();
+        let saved_top = self.top_level_scope;
+
+        self.current_func = Some(name.clone());
+        self.top_level_scope = is_init;
+        self.block_terminated = false;
+        self.loop_stack.clear();
+        self.prologue.clear();
+
+        let params_decl = sig
+            .params
+            .iter()
+            .enumerate()
+            .map(|(i, _)| format!("%Value %arg{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+
+        if !is_init {
+            let global_decls = Self::collect_global_decls_from_stmts(body);
+            let mut locals: HashSet<String> = HashSet::new();
+            for p in &sig.params {
+                if !global_decls.contains(p) {
+                    locals.insert(p.clone());
+                }
+            }
+            Self::collect_local_decls(body, &mut locals, &global_decls);
+            let mut names: Vec<String> = locals.iter().cloned().collect();
+            names.sort();
+            for n in names {
+                let slot = self.reserve_slot();
+                self.vars.insert(n.clone(), slot.clone());
+                self.local_names.insert(n);
+                self.local_slots.push(slot.clone());
+                let t1 = self.next_temp();
+                let t2 = self.next_temp();
+                writeln!(self.prologue, "  {t1} = insertvalue %Value undef, i8 11, 0").unwrap();
+                writeln!(self.prologue, "  {t2} = insertvalue %Value {t1}, i64 0, 1").unwrap();
+                writeln!(self.prologue, "  store %Value {t2}, %Value* %{slot}").unwrap();
+            }
+            for (i, p) in sig.params.iter().enumerate() {
+                if let Some(slot) = self.vars.get(p).cloned() {
+                    writeln!(self.prologue, "  store %Value %arg{i}, %Value* %{slot}").unwrap();
+                }
+            }
+        }
+
+        let mut body_ir = String::new();
+        for s in body {
+            self.emit_stmt(s, &mut body_ir)?;
+        }
+        if !self.block_terminated {
+            let none = self.emit_value_const(&mut body_ir, 3, 0);
+            if !is_init {
+                self.emit_local_cleanup(&mut body_ir);
+            }
+            self.terminate(&mut body_ir, &format!("ret %Value {none}"));
+        }
+
+        let mut fn_ir = String::new();
+        writeln!(fn_ir, "define %Value @{name}({params_decl}) {{").unwrap();
+        writeln!(fn_ir, "entry:").unwrap();
+        fn_ir.push_str(&self.prologue);
+        fn_ir.push_str(&body_ir);
+        writeln!(fn_ir, "}}").unwrap();
+        self.emitted_functions.push(fn_ir);
+
+        self.vars = saved_vars;
+        self.local_names = saved_locals;
+        self.local_slots = saved_slots;
+        self.extra_slots = saved_extra_slots;
+        self.var_types = saved_types;
+        self.prologue = saved_prologue;
+        self.block_terminated = saved_terminated;
+        self.loop_stack = saved_loops;
+        self.current_func = saved_func;
+        self.top_level_scope = saved_top;
+        Ok(())
+    }
+
+    fn allocate_global(&mut self, name: &str) -> String {
+        if let Some(sym) = self.global_symbols.get(name) {
+            return sym.clone();
+        }
+        let clean: String = name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let sym = format!("g_{clean}_{}", self.globals.len());
+        self.global_symbols.insert(name.to_string(), sym.clone());
+        self.globals.push((name.to_string(), sym.clone()));
+        sym
     }
 
     pub fn finish(mut self, program: &Program) -> CodegenResult<String> {
-        let mut body = String::new();
+        // 1. Collect top-level function signatures (only top-level FuncDefs).
+        let mut func_bodies: Vec<(FuncSig, Vec<Statement>)> = Vec::new();
         for stmt in &program.statements {
-            let s = self.emit_stmt(stmt)?;
-            body.push_str(&s);
-        }
-        let has_ret = program
-            .statements
-            .iter()
-            .any(|s| matches!(s, Statement::Return { .. }));
-        if !has_ret && !self.block_terminated {
-            body.push_str("  ret void\n");
+            match stmt {
+                Statement::FuncDef {
+                    name,
+                    params,
+                    defaults,
+                    body,
+                } => {
+                    if self.functions.contains_key(name) {
+                        return self.err(format!("duplicate function definition '{name}'"));
+                    }
+                    let sig = FuncSig {
+                        name: name.clone(),
+                        params: params.clone(),
+                        defaults: defaults.clone(),
+                    };
+                    self.functions.insert(name.clone(), sig.clone());
+                    self.function_order.push(name.clone());
+                    func_bodies.push((sig, body.clone()));
+                }
+                _ => {}
+            }
         }
 
+        // 2. Collect module globals from top-level assignments and global declarations.
+        let mut global_names: HashSet<String> = HashSet::new();
+        for stmt in &program.statements {
+            Self::collect_globals_from_stmt(stmt, &mut global_names);
+        }
+        // Module init functions (generated by the import resolver) assign
+        // directly to module globals.
+        for (sig, body) in &func_bodies {
+            if sig.name.starts_with("__module_init_") {
+                for s in body {
+                    Self::collect_globals_from_stmt(s, &mut global_names);
+                }
+            }
+        }
+        let mut sorted_globals: Vec<String> = global_names.into_iter().collect();
+        sorted_globals.sort();
+        for name in sorted_globals {
+            self.allocate_global(&name);
+        }
+
+        // 3. Emit all functions.
+        for (sig, body) in &func_bodies {
+            self.generate_function(sig, body)?;
+        }
+
+        // 4. Emit main body.
+        self.vars.clear();
+        self.local_names.clear();
+        self.local_slots.clear();
+        self.var_types.clear();
+        self.prologue.clear();
+        self.block_terminated = false;
+        self.loop_stack.clear();
+        self.current_func = None;
+        self.top_level_scope = true;
+        let mut main_ir = String::new();
+        for stmt in &program.statements {
+            if matches!(stmt, Statement::FuncDef { .. }) {
+                continue;
+            }
+            self.emit_stmt(stmt, &mut main_ir)?;
+        }
+        if !self.block_terminated {
+            self.emit_local_cleanup(&mut main_ir);
+            self.emit_global_cleanup(&mut main_ir);
+            self.terminate(&mut main_ir, "ret i32 0");
+        }
+
+        // 5. Assemble module.
         let mut ir = String::new();
-        for l in &self.lines {
-            ir.push_str(l);
+        ir.push_str("; Module: main\n");
+        ir.push_str(VALUE_TYPE_DEF);
+        ir.push_str("\n\n");
+        for line in RUNTIME_DECLS {
+            ir.push_str(line);
             ir.push('\n');
         }
-        for func_ir in &self.emitted_functions {
-            ir.push_str(func_ir);
+        ir.push('\n');
+        for line in &self.string_consts {
+            ir.push_str(line);
             ir.push('\n');
         }
-        ir.push_str("define void @main() {\n");
-        ir.push_str("entry:\n");
-        ir.push_str(&body);
-        ir.push_str("}\n");
+        for (_, sym) in &self.globals {
+            writeln!(ir, "@{sym} = internal global %Value {{ i8 11, i64 0 }}").unwrap();
+        }
+        ir.push('\n');
+        for func in &self.emitted_functions {
+            ir.push_str(func);
+            ir.push('\n');
+        }
+        writeln!(ir, "define i32 @main() {{").unwrap();
+        writeln!(ir, "entry:").unwrap();
+        ir.push_str(&self.prologue);
+        ir.push_str(&main_ir);
+        writeln!(ir, "}}").unwrap();
         Ok(ir)
     }
+}
+
+#[derive(Clone, Copy)]
+enum CollectionKind {
+    List,
+    Tuple,
+    Set,
 }

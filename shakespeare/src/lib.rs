@@ -4,17 +4,15 @@
 //!   source -> Lexer -> Parser -> AST -> Semantic Analysis -> IR
 //!            -> Optimiser -> LLVM Codegen -> Object -> Linker -> Native Executable
 //!
-//! The existing Python reference interpreter (lipogram.py) remains untouched and
-//! serves as the behavioural reference for the language.
+//! All testing is done via Rust/Cargo. See tests/ directory for integration
+//! and benchmark tests.
 
 pub mod ast;
 pub mod cli;
 pub mod codegen;
 pub mod diagnostics;
-pub mod ir;
 pub mod lexer;
 pub mod modules;
-pub mod optimizer;
 pub mod parser;
 pub mod runtime;
 pub mod semantic;
@@ -51,6 +49,7 @@ pub fn compile(source: &str) -> Result<(Program, String)> {
 
 #[cfg(test)]
 mod tests {
+    use crate::codegen::Codegen;
     use crate::lexer::Lexer;
     use crate::parser::Parser;
     use crate::semantic::analyze;
@@ -350,11 +349,11 @@ mod tests {
     }
 
     #[test]
-    fn codegen_integer_division_converts_to_double() {
+    fn codegen_integer_division_uses_runtime() {
         let ir = generate_ir("x = 10 / 4\n");
         assert!(
-            ir.contains("fdiv double"),
-            "IR should contain fdiv for int division:\n{ir}"
+            ir.contains("lip_div"),
+            "IR should call lip_div for int division (enables zero-divisor check):\n{ir}"
         );
     }
 
@@ -417,87 +416,411 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    // Regression tests for Phase 9.1 correctness fixes
+    // -----------------------------------------------------------------------
+
+    // Lexer: infix minus should not be treated as a negative number
+    #[test]
+    fn lexer_infix_minus_is_binary_operator() {
+        let kinds = tokenize("x = 10-3\n");
+        assert!(
+            kinds
+                .iter()
+                .any(|k| matches!(k, crate::lexer::TokenKind::Minus)),
+            "10-3 should tokenize Int(10), Minus, Int(3): {:?}",
+            kinds
+        );
+        // The two Int tokens should be at positions 2 and 4 (with Minus at 3)
+        let int_positions: Vec<usize> = kinds
+            .iter()
+            .enumerate()
+            .filter_map(|(i, k)| match k {
+                crate::lexer::TokenKind::Int(_) => Some(i),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(int_positions, vec![2, 4]);
+        // Verify there's a Minus between them
+        assert!(matches!(kinds[3], crate::lexer::TokenKind::Minus));
+    }
+
+    // Lexer: unary negative number still works at expression start
+    #[test]
+    fn lexer_unary_negative_still_works() {
+        let kinds = tokenize("x = -5\n");
+        assert!(
+            kinds
+                .iter()
+                .any(|k| matches!(k, crate::lexer::TokenKind::Int(-5))),
+            "x = -5 should tokenize Int(-5): {:?}",
+            kinds
+        );
+    }
+
+    // Lexer: negative number after operator still works
+    #[test]
+    fn lexer_negative_after_operator() {
+        let kinds = tokenize("x = 10+-3\n");
+        let ints: Vec<(usize, i64)> = kinds
+            .iter()
+            .enumerate()
+            .filter_map(|(i, k)| match k {
+                crate::lexer::TokenKind::Int(v) => Some((i, *v)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ints, vec![(2, 10), (4, -3)]);
+    }
+
+    // Codegen: division routes through runtime for zero-divisor check
+    #[test]
+    fn codegen_division_uses_runtime() {
+        let ir = generate_ir("x = 10 / 4\n");
+        assert!(
+            ir.contains("lip_div"),
+            "Division should call lip_div runtime: {ir}"
+        );
+    }
+
+    // Codegen: modulo routes through runtime
+    #[test]
+    fn codegen_modulo_uses_runtime() {
+        let ir = generate_ir("x = 10 % 3\n");
+        assert!(
+            ir.contains("lip_mod"),
+            "Modulo should call lip_mod runtime: {ir}"
+        );
+    }
+
+    // Semantic: top-level return is rejected
+    #[test]
+    fn semantic_top_level_return_rejected() {
+        let mut lexer = Lexer::new("return 42\n");
+        let tokens = lexer.tokenize().unwrap();
+        let parser = Parser::new(tokens);
+        let program = parser.parse().unwrap();
+        let errors = analyze(&program).unwrap_err();
+        assert!(
+            errors.iter().any(|e| e.message.contains("return")),
+            "Top-level return should error: {:?}",
+            errors
+        );
+    }
+
+    // Semantic: return inside function is accepted
+    #[test]
+    fn semantic_return_in_function_accepted() {
+        let src = "func f():\n    return 1\n";
+        let mut lexer = Lexer::new(src);
+        let tokens = lexer.tokenize().unwrap();
+        let parser = Parser::new(tokens);
+        let program = parser.parse().unwrap();
+        assert!(analyze(&program).is_ok());
+    }
+
+    // Codegen: unreachable code after return is rejected
+    #[test]
+    fn codegen_unreachable_after_return_rejected() {
+        let src = "func f():\n    return 1\n    print(2)\n";
+        let mut lexer = Lexer::new(src);
+        let tokens = lexer.tokenize().unwrap();
+        let parser = Parser::new(tokens);
+        let program = parser.parse().unwrap();
+        analyze(&program).unwrap();
+        let codegen = Codegen::new("main");
+        let result = codegen.finish(&program);
+        assert!(
+            result.is_err(),
+            "Codegen should reject unreachable code after return"
+        );
+    }
+
+    // Codegen: break outside loop is rejected
+    #[test]
+    fn codegen_break_outside_loop_rejected() {
+        let src = "break\n";
+        let mut lexer = Lexer::new(src);
+        let tokens = lexer.tokenize().unwrap();
+        let parser = Parser::new(tokens);
+        let program = parser.parse().unwrap();
+        analyze(&program).unwrap();
+        let codegen = Codegen::new("main");
+        let result = codegen.finish(&program);
+        assert!(result.is_err(), "Codegen should reject break outside loop");
+    }
+
+    // Codegen: break inside loop is accepted
+    #[test]
+    fn codegen_break_inside_loop_accepted() {
+        let src = "for i in range(3):\n    break\n";
+        let mut lexer = Lexer::new(src);
+        let tokens = lexer.tokenize().unwrap();
+        let parser = Parser::new(tokens);
+        let program = parser.parse().unwrap();
+        analyze(&program).unwrap();
+        let codegen = Codegen::new("main");
+        let result = codegen.finish(&program);
+        assert!(
+            result.is_ok(),
+            "Break inside loop should codegen: {result:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Regression tests for Phase 9.2 memory safety and native pipeline fixes
+    // -----------------------------------------------------------------------
+
+    // Codegen: print statements release temporary Values
+    #[test]
+    fn codegen_print_releases_temp_values() {
+        let ir = generate_ir("print(\"hello\")\n");
+        assert!(
+            ir.contains("lip_release"),
+            "Print should release temporary Values: {ir}"
+        );
+    }
+
+    // Codegen: variable reassignment releases old value
+    #[test]
+    fn codegen_reassignment_releases_old_value() {
+        let ir = generate_ir("x = 1\nx = 2\n");
+        assert!(
+            ir.contains("lip_release"),
+            "Reassignment should release old value: {ir}"
+        );
+    }
+
+    // Codegen: if condition releases temporary Value
+    #[test]
+    fn codegen_if_condition_releases_temp() {
+        let ir = generate_ir("if true:\n    print(1)\n");
+        assert!(
+            ir.contains("lip_release"),
+            "If condition should release temporary Value: {ir}"
+        );
+    }
+
+    // Codegen: while condition releases temporary Value
+    #[test]
+    fn codegen_while_condition_releases_temp() {
+        let ir = generate_ir("x = 0\nwhile x < 3:\n    x = x + 1\n");
+        assert!(
+            ir.contains("lip_release"),
+            "While condition should release temporary Value: {ir}"
+        );
+    }
+
+    // Codegen: for loop releases temporary Values
+    #[test]
+    fn codegen_for_loop_releases_temps() {
+        let ir = generate_ir("for i in range(3):\n    print(i)\n");
+        assert!(
+            ir.contains("lip_release"),
+            "For loop should release temporary Values: {ir}"
+        );
+    }
+
+    // Codegen: string constants use @ prefix (LLVM global)
+    #[test]
+    fn codegen_string_uses_at_prefix() {
+        let ir = generate_ir("x = \"hello\"\n");
+        assert!(
+            ir.contains("@str1 = private constant"),
+            "String constant should use @ prefix: {ir}"
+        );
+        assert!(
+            !ir.contains(".str1 = private constant"),
+            "String constant should not use . prefix: {ir}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Codegen: string concatenation calls lip_add
+    #[test]
+    fn codegen_string_concat_calls_lip_add() {
+        let ir = generate_ir("a = \"a\"\nb = \"b\"\nprint(a + b)\n");
+        assert!(
+            ir.contains("lip_add"),
+            "String concatenation should call lip_add: {ir}"
+        );
+        assert!(
+            ir.contains("lip_release_from_struct"),
+            "String concat result should release owned string: {ir}"
+        );
+    }
+
+    // Codegen: scope cleanup releases variables at function exit
+    #[test]
+    fn codegen_scope_cleanup_releases_variables() {
+        let ir = generate_ir(
+            "func f():
+    x = 1
+    y = 2
+    return x\n",
+        );
+        assert!(
+            ir.contains("lip_release"),
+            "Function scope cleanup should release variables: {ir}"
+        );
+    }
+
+    // Codegen: scope cleanup releases owned strings at function exit
+    #[test]
+    fn codegen_scope_cleanup_releases_owned_strings() {
+        let ir = generate_ir("func f():\n    s = \"a\" + \"b\"\n    return s\n");
+        assert!(
+            ir.contains("lip_release_from_struct"),
+            "Function scope cleanup should release owned strings: {ir}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Phase 9.3 regression/stress tests: scope-exit memory cleanup,
+    // control-flow termination, and break/continue safety
+    // -----------------------------------------------------------------------
+
+    // Codegen: break inside loop releases owned locals before exiting
+    #[test]
+    fn codegen_break_releases_owned_locals() {
+        let ir = generate_ir(
+            "func f():\n    s = \"a\" + \"b\"\n    for i in range(3):\n        break\n    return s\n",
+        );
+        assert!(
+            ir.contains("lip_release_from_struct"),
+            "Break inside loop should release owned locals: {ir}"
+        );
+    }
+
+    // Codegen: continue inside loop releases owned locals before next iteration
+    #[test]
+    fn codegen_continue_releases_owned_locals() {
+        let ir = generate_ir(
+            "func f():\n    s = \"a\" + \"b\"\n    for i in range(3):\n        continue\n    return s\n",
+        );
+        assert!(
+            ir.contains("lip_release_from_struct"),
+            "Continue inside loop should release owned locals: {ir}"
+        );
+    }
+
+    // Codegen: continue outside loop is rejected
+    #[test]
+    fn codegen_continue_outside_loop_rejected() {
+        let src = "continue\n";
+        let mut lexer = Lexer::new(src);
+        let tokens = lexer.tokenize().unwrap();
+        let parser = Parser::new(tokens);
+        let program = parser.parse().unwrap();
+        analyze(&program).unwrap();
+        let codegen = Codegen::new("main");
+        let result = codegen.finish(&program);
+        assert!(
+            result.is_err(),
+            "Codegen should reject continue outside loop"
+        );
+    }
+
+    // Codegen: multiple owned locals all released at function exit
+    #[test]
+    fn codegen_multiple_owned_locals_released() {
+        let ir = generate_ir(
+            "func f():\n    s1 = \"a\" + \"b\"\n    s2 = \"c\" + \"d\"\n    return s1\n",
+        );
+        let count = ir.matches("lip_release_from_struct").count();
+        assert!(
+            count >= 2,
+            "Multiple owned locals should all be released at function exit (got {count}): {ir}"
+        );
+    }
+
+    // Codegen: nested string concatenation releases intermediate owned strings
+    #[test]
+    fn codegen_nested_string_concat_releases() {
+        let ir = generate_ir("func f():\n    x = \"a\" + \"b\" + \"c\"\n    return x\n");
+        assert!(
+            ir.contains("lip_release_from_struct"),
+            "Nested string concatenation should release intermediate owned strings: {ir}"
+        );
+    }
+
+    // Codegen: break/continue inside nested loops both work
+    #[test]
+    fn codegen_nested_break_continue_accepted() {
+        let src = "for i in range(3):\n    for j in range(3):\n        break\n";
+        let mut lexer = Lexer::new(src);
+        let tokens = lexer.tokenize().unwrap();
+        let parser = Parser::new(tokens);
+        let program = parser.parse().unwrap();
+        analyze(&program).unwrap();
+        let codegen = Codegen::new("main");
+        let result = codegen.finish(&program);
+        assert!(
+            result.is_ok(),
+            "Break inside nested loops should codegen: {result:?}"
+        );
+    }
+
     // Integration tests (conditional on LLVM tools)
     // -----------------------------------------------------------------------
 
-    fn llvm_tools_available() -> bool {
-        std::process::Command::new("llc")
-            .arg("--version")
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-    }
-
-    fn compile_and_run(src: &str) -> Option<String> {
-        if !llvm_tools_available() {
-            return None;
-        }
+    fn compile_and_run(src: &str) -> String {
         use std::fs;
         use std::process::Command;
+        use std::sync::atomic::{AtomicU64, Ordering};
 
-        let tmp_dir = std::env::temp_dir();
-        let src_path = tmp_dir.join("shakespeare_test.lip");
-        fs::write(&src_path, src).ok()?;
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_dir =
+            std::env::temp_dir().join(format!("shakespeare-test-{}-{id}", std::process::id()));
+        fs::create_dir_all(&tmp_dir).unwrap_or_else(|e| {
+            panic!(
+                "cannot create test temp directory {}: {e}",
+                tmp_dir.display()
+            )
+        });
+        let src_path = tmp_dir.join("program.lip");
+        let exe_path = tmp_dir.join("program");
+        fs::write(&src_path, src)
+            .unwrap_or_else(|e| panic!("cannot write test source {}: {e}", src_path.display()));
 
-        let exe_path = tmp_dir.join("shakespeare_test_out");
-
-        let build_status = Command::new(
-            std::env::var("CARGO_BIN_EXE_shakespeare")
-                .unwrap_or_else(|_| "shakespeare".to_string()),
-        )
-        .arg("build")
-        .arg(&src_path)
-        .arg("--output")
-        .arg(&exe_path)
-        .env(
-            "PATH",
-            format!(
-                "/opt/homebrew/opt/llvm@20/bin:{}",
-                std::env::var("PATH").unwrap_or_default()
-            ),
-        )
-        .output()
-        .ok()?;
-
-        if !build_status.status.success() {
-            return None;
+        if let Err(err) =
+            crate::cli::build_file(&src_path.to_string_lossy(), &exe_path.to_string_lossy())
+        {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            panic!("native build failed for source:\n{src}\n{err}");
         }
 
-        let run_output = Command::new(&exe_path).output().ok()?;
-
-        if !run_output.status.success() {
-            return None;
-        }
-
-        Some(
-            String::from_utf8_lossy(&run_output.stdout)
-                .trim()
-                .to_string(),
-        )
+        let run_output = Command::new(&exe_path)
+            .output()
+            .unwrap_or_else(|e| panic!("failed to execute {}: {e}", exe_path.display()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        assert!(
+            run_output.status.success(),
+            "compiled program exited with {} for source:\n{src}\nstderr: {}",
+            run_output.status,
+            String::from_utf8_lossy(&run_output.stderr)
+        );
+        String::from_utf8_lossy(&run_output.stdout)
+            .trim()
+            .to_string()
     }
 
     #[test]
     fn integration_integer_addition() {
         let output = compile_and_run("x = 10 + 5\nprint(x)\n");
-        if let Some(output) = output {
-            assert_eq!(output, "15");
-        }
+        assert_eq!(output, "15");
     }
 
     #[test]
     fn integration_decimal_arithmetic() {
         let output = compile_and_run("x = 3.14\nprint(x)\n");
-        if let Some(output) = output {
-            assert_eq!(output, "3.14");
-        }
+        assert_eq!(output, "3.14");
     }
 
     #[test]
     fn integration_mixed_arithmetic() {
         let output = compile_and_run("x = 10\nx = 3.5\ny = x + 2\nprint(y)\n");
-        if let Some(output) = output {
-            assert_eq!(output, "5.5");
-        }
+        assert_eq!(output, "5.5");
     }
 
     #[test]
@@ -505,17 +828,13 @@ mod tests {
         let output = compile_and_run(
             "func fact(n):\n    if n <= 1:\n        return 1\n    return n * fact(n - 1)\nprint(fact(5))\n",
         );
-        if let Some(output) = output {
-            assert_eq!(output, "120");
-        }
+        assert_eq!(output, "120");
     }
 
     #[test]
     fn integration_type_changing_reassignment() {
         let output = compile_and_run("x = 10\nx = 3.5\ny = x + 2\nprint(y)\n");
-        if let Some(output) = output {
-            assert_eq!(output, "5.5");
-        }
+        assert_eq!(output, "5.5");
     }
 
     #[test]
@@ -523,24 +842,134 @@ mod tests {
         let output = compile_and_run(
             "count = 0\nwhile count < 3:\n    print(count)\n    count = count + 1\n",
         );
-        if let Some(output) = output {
-            assert_eq!(output, "0\n1\n2");
-        }
+        assert_eq!(output, "0\n1\n2");
     }
 
     #[test]
     fn integration_for_loop() {
         let output = compile_and_run("for i in range(3):\n    print(i)\n");
-        if let Some(output) = output {
-            assert_eq!(output, "0\n1\n2");
-        }
+        assert_eq!(output, "0\n1\n2");
     }
 
     #[test]
     fn integration_if_else() {
         let output = compile_and_run("if true:\n    print(\"yes\")\nelse:\n    print(\"no\")\n");
-        if let Some(output) = output {
-            assert_eq!(output, "yes");
-        }
+        assert_eq!(output, "yes");
+    }
+
+    // -----------------------------------------------------------------------
+    // Collection regression tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn integration_list_literal_and_len() {
+        let output = compile_and_run("x = [1, 2, 3]\nprint(len(x))\n");
+        assert_eq!(output, "3");
+    }
+
+    #[test]
+    fn integration_list_indexing() {
+        let output = compile_and_run("x = [10, 20, 30]\nprint(x[0])\nprint(x[1])\nprint(x[2])\n");
+        assert_eq!(output, "10\n20\n30");
+    }
+
+    #[test]
+    fn integration_list_negative_indexing() {
+        let output =
+            compile_and_run("x = [10, 20, 30]\nprint(x[-1])\nprint(x[-2])\nprint(x[-3])\n");
+        assert_eq!(output, "30\n20\n10");
+    }
+
+    #[test]
+    fn integration_list_slicing() {
+        let output = compile_and_run("x = [1, 2, 3, 4, 5]\nprint(len(x[1:4]))\n");
+        assert_eq!(output, "3");
+    }
+
+    #[test]
+    fn integration_empty_list() {
+        let output = compile_and_run("x = []\nprint(len(x))\n");
+        assert_eq!(output, "0");
+    }
+
+    #[test]
+    fn integration_nested_list() {
+        let output = compile_and_run(
+            "x = [[1, 2], [3, 4]]\nprint(x[0][0])\nprint(x[1][1])\nprint(len(x))\n",
+        );
+        assert_eq!(output, "1\n4\n2");
+    }
+
+    #[test]
+    fn integration_dict_literal_and_len() {
+        let output = compile_and_run("d = {\"a\": 1, \"b\": 2}\nprint(len(d))\n");
+        assert_eq!(output, "2");
+    }
+
+    #[test]
+    fn integration_dict_indexing() {
+        let output =
+            compile_and_run("d = {\"a\": 1, \"b\": 2}\nprint(d[\"a\"])\nprint(d[\"b\"])\n");
+        assert_eq!(output, "1\n2");
+    }
+
+    #[test]
+    fn integration_empty_dict() {
+        let output = compile_and_run("d = {}\nprint(len(d))\n");
+        assert_eq!(output, "0");
+    }
+
+    #[test]
+    fn integration_set_literal_and_len() {
+        let output = compile_and_run("s = {1, 2, 3}\nprint(len(s))\n");
+        assert_eq!(output, "3");
+    }
+
+    #[test]
+    fn integration_empty_set() {
+        let output = compile_and_run("s = {}\nprint(len(s))\n");
+        assert_eq!(output, "0");
+    }
+
+    #[test]
+    fn integration_tuple_literal_and_len() {
+        let output = compile_and_run("t = (10, 20, 30)\nprint(len(t))\n");
+        assert_eq!(output, "3");
+    }
+
+    #[test]
+    fn integration_tuple_indexing() {
+        let output = compile_and_run("t = (10, 20, 30)\nprint(t[0])\nprint(t[1])\nprint(t[2])\n");
+        assert_eq!(output, "10\n20\n30");
+    }
+
+    #[test]
+    fn integration_string_indexing() {
+        let output = compile_and_run("s = \"hello\"\nprint(s[0])\nprint(s[1])\nprint(s[4])\n");
+        assert_eq!(output, "h\ne\no");
+    }
+
+    #[test]
+    fn integration_string_slicing() {
+        let output = compile_and_run("s = \"hello\"\nprint(s[1:4])\n");
+        assert_eq!(output, "ell");
+    }
+
+    #[test]
+    fn integration_string_concat() {
+        let output = compile_and_run("print(\"Hello \" + \"World\")\n");
+        assert_eq!(output, "Hello World");
+    }
+
+    #[test]
+    fn integration_string_len() {
+        let output = compile_and_run("print(len(\"hello\"))\n");
+        assert_eq!(output, "5");
+    }
+
+    #[test]
+    fn integration_collection_reassignment() {
+        let output = compile_and_run("x = [1, 2]\nx = [3, 4, 5]\nprint(len(x))\nprint(x[0])\n");
+        assert_eq!(output, "3\n3");
     }
 }

@@ -8,10 +8,23 @@ pub type Result<T> = std::result::Result<T, Vec<Diagnostic>>;
 struct Resolver {
     scopes: Vec<Vec<String>>,
     errors: Vec<Diagnostic>,
+    /// Number of enclosing function bodies. Used to reject top-level `return`.
+    in_function: usize,
 }
 
 const BUILTINS: &[&str] = &[
-    "print", "range", "len", "str", "int", "float", "bool", "open", "abs", "max", "min", "sum",
+    "print",
+    "input",
+    "range",
+    "len",
+    "string",
+    "integer",
+    "decimal",
+    "bool",
+    "open",
+    "pow",
+    "ValueError",
+    "TypeError",
 ];
 
 impl Resolver {
@@ -19,6 +32,7 @@ impl Resolver {
         Self {
             scopes: vec![Vec::new()],
             errors: Vec::new(),
+            in_function: 0,
         }
     }
 
@@ -123,13 +137,27 @@ impl Resolver {
                         self.resolve_expr(obj);
                         self.resolve_expr(index);
                     }
-                    AssignTarget::Slice { obj, .. } => {
+                    AssignTarget::Slice {
+                        obj,
+                        start,
+                        stop,
+                        step,
+                    } => {
                         self.resolve_expr(obj);
+                        if let Some(e) = start {
+                            self.resolve_expr(e);
+                        }
+                        if let Some(e) = stop {
+                            self.resolve_expr(e);
+                        }
+                        if let Some(e) = step {
+                            self.resolve_expr(e);
+                        }
                     }
                 }
             }
             Statement::Print { args } => {
-                for a in args {
+                for (a, _) in args {
                     self.resolve_expr(a);
                 }
             }
@@ -159,32 +187,54 @@ impl Resolver {
             } => {
                 self.resolve_expr(iterable);
                 self.declare(target.clone());
-                self.enter_scope();
+                // Lipogram variables are function-scoped, so a for-loop body
+                // does not introduce a new scope.
                 for s in body {
                     self.resolve_stmt(s);
                 }
-                self.leave_scope();
             }
-            Statement::FuncDef { params, body, .. } => {
+            Statement::FuncDef {
+                params,
+                defaults: _,
+                body,
+                ..
+            } => {
+                // Default argument expressions are resolved at call time
+                // (in the caller's scope), not at definition time. Do not
+                // resolve them here.
                 self.enter_scope();
                 for p in params {
                     self.declare(p.clone());
                 }
+                self.in_function += 1;
                 for s in body {
                     self.resolve_stmt(s);
                 }
+                self.in_function -= 1;
                 self.leave_scope();
             }
             Statement::Return { value } => {
+                if self.in_function == 0 {
+                    self.errors.push(Diagnostic::error(
+                        "`return` outside of a function".to_string(),
+                        Location::unknown(),
+                    ));
+                }
                 if let Some(v) = value {
                     self.resolve_expr(v);
                 }
             }
             Statement::Break | Statement::Continue => {}
-            Statement::Global { names } | Statement::Nonlocal { names } => {
+            Statement::Global { names } => {
                 for n in names {
                     self.declare(n.clone());
                 }
+            }
+            Statement::Nonlocal { .. } => {
+                self.errors.push(Diagnostic::error(
+                    "nonlocal is not supported by the native compiler (nested functions are deferred)".to_string(),
+                    Location::unknown(),
+                ));
             }
             Statement::Import { module, alias } => {
                 self.declare(alias.clone().unwrap_or(module.clone()));
@@ -200,6 +250,10 @@ impl Resolver {
                 orelse,
                 finally,
             } => {
+                self.errors.push(Diagnostic::error(
+                    "try/except/finally is not supported by the native compiler yet".to_string(),
+                    Location::unknown(),
+                ));
                 for s in body {
                     self.resolve_stmt(s);
                 }
@@ -207,11 +261,9 @@ impl Resolver {
                     if let Some(v) = var {
                         self.declare(v.clone());
                     }
-                    self.enter_scope();
                     for s in hbody {
                         self.resolve_stmt(s);
                     }
-                    self.leave_scope();
                 }
                 if let Some(o) = orelse {
                     for s in o {
@@ -225,6 +277,10 @@ impl Resolver {
                 }
             }
             Statement::Raise { expr } => {
+                self.errors.push(Diagnostic::error(
+                    "raise is not supported by the native compiler yet".to_string(),
+                    Location::unknown(),
+                ));
                 if let Some(e) = expr {
                     self.resolve_expr(e);
                 }
@@ -233,11 +289,69 @@ impl Resolver {
     }
 
     pub fn analyze(mut self, program: &Program) -> Result<()> {
-        // Pre-declare all function names so forward references resolve
-        for stmt in &program.statements {
-            if let Statement::FuncDef { name, .. } = stmt {
-                self.declare(name.clone());
+        // Lipogram variables are function/module scoped and module-level names
+        // are resolved dynamically by the reference environment, so a function
+        // body may reference a module variable assigned later. Pre-declare all
+        // top-level names (functions, variables, loop targets, imports) before
+        // resolving any statement bodies.
+        fn collect_top_names(stmts: &[Statement], out: &mut Vec<String>) {
+            for stmt in stmts {
+                match stmt {
+                    Statement::FuncDef { name, .. } => out.push(name.clone()),
+                    Statement::Assign {
+                        target: AssignTarget::Var(name),
+                        ..
+                    } => out.push(name.clone()),
+                    Statement::For { target, body, .. } => {
+                        out.push(target.clone());
+                        collect_top_names(body, out);
+                    }
+                    Statement::If { branches, orelse } => {
+                        for (_, body) in branches {
+                            collect_top_names(body, out);
+                        }
+                        if let Some(body) = orelse {
+                            collect_top_names(body, out);
+                        }
+                    }
+                    Statement::While { body, .. } => collect_top_names(body, out),
+                    Statement::Import { module, alias } => {
+                        out.push(alias.clone().unwrap_or_else(|| module.clone()));
+                    }
+                    Statement::FromImport { names, .. } => {
+                        for (name, alias) in names {
+                            out.push(alias.clone().unwrap_or_else(|| name.clone()));
+                        }
+                    }
+                    Statement::Global { names } => out.extend(names.iter().cloned()),
+                    Statement::Try {
+                        body,
+                        handlers,
+                        orelse,
+                        finally,
+                    } => {
+                        collect_top_names(body, out);
+                        for (_, var, b) in handlers {
+                            if let Some(v) = var {
+                                out.push(v.clone());
+                            }
+                            collect_top_names(b, out);
+                        }
+                        if let Some(b) = orelse {
+                            collect_top_names(b, out);
+                        }
+                        if let Some(b) = finally {
+                            collect_top_names(b, out);
+                        }
+                    }
+                    _ => {}
+                }
             }
+        }
+        let mut top_names = Vec::new();
+        collect_top_names(&program.statements, &mut top_names);
+        for name in top_names {
+            self.declare(name);
         }
         for stmt in &program.statements {
             self.resolve_stmt(stmt);

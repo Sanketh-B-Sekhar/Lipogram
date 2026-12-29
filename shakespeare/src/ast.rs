@@ -13,7 +13,9 @@ pub enum Statement {
         value: Expr,
     },
     Print {
-        args: Vec<Expr>,
+        /// Each argument paired with whether whitespace followed the preceding comma.
+        /// The first argument always has `false`.
+        args: Vec<(Expr, bool)>,
     },
     If {
         branches: Vec<(Expr, Vec<Statement>)>,
@@ -139,6 +141,7 @@ pub enum BinOp {
     Is,
     IsNot,
     In,
+    NotIn,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

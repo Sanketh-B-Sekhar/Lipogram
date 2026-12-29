@@ -1,7 +1,7 @@
 //! Shakespeare compiler entry point.
 //!
 //! Usage:
-//!   shakespeare build <file.lip> [--debug|--release|--max]
+//!   shakespeare build <file.lip> [--output out]
 //!   shakespeare run <file.lip>
 //!   shakespeare check <file.lip>
 //!   shakespeare version
@@ -10,11 +10,5 @@
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    match shakespeare::cli::run() {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("shakespeare: {e}");
-            ExitCode::FAILURE
-        }
-    }
+    shakespeare::cli::run()
 }

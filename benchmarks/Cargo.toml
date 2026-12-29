@@ -1,0 +1,14 @@
+[package]
+name = "lipogram_benchmarks"
+version = "0.1.0"
+edition = "2021"
+description = "Benchmark suite comparing Shakespeare (Lipogram), Python, and Rust"
+
+[dependencies]
+shakespeare = { path = "../shakespeare" }
+
+[[bin]]
+name = "lipogram_benchmarks"
+path = "src/main.rs"
+
+[workspace]

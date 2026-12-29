@@ -88,20 +88,22 @@ impl Parser {
                 Ok(Statement::Continue)
             }
             TokenKind::Id(_) => {
-                // Distinguish assignment (target = value) from expression statement.
+                // Distinguish assignment (target = value, including index and
+                // slice assignment targets) from an expression statement such
+                // as a method call.
                 let saved = self.pos;
-                let target = self.parse_assign_target()?;
-                if self.peek_kind() == TokenKind::Assign {
-                    self.advance(); // '='
-                    let value = self.expression()?;
-                    self.expect_newline()?;
-                    Ok(Statement::Assign { target, value })
-                } else {
-                    self.pos = saved;
-                    let expr = self.expression()?;
-                    self.expect_newline()?;
-                    Ok(Statement::Expr(expr))
+                if let Ok(target) = self.parse_assign_target() {
+                    if self.peek_kind() == TokenKind::Assign {
+                        self.advance(); // '='
+                        let value = self.expression()?;
+                        self.expect_newline()?;
+                        return Ok(Statement::Assign { target, value });
+                    }
                 }
+                self.pos = saved;
+                let expr = self.expression()?;
+                self.expect_newline()?;
+                Ok(Statement::Expr(expr))
             }
             _ => Err(Diagnostic::error(
                 format!("Unexpected token {:?}", tok.kind),
@@ -131,12 +133,14 @@ impl Parser {
     fn print_statement(&mut self) -> ParseResult<Statement> {
         self.advance(); // print
         self.expect(TokenKind::LParen)?;
-        let mut args = Vec::new();
+        let mut args: Vec<(Expr, bool)> = Vec::new();
         if self.peek_kind() != TokenKind::RParen {
-            args.push(self.expression()?);
+            args.push((self.expression()?, false));
             while self.peek_kind() == TokenKind::Comma {
+                let comma_tok = self.peek().clone();
                 self.advance();
-                args.push(self.expression()?);
+                let ws_after = comma_tok.whitespace_after_comma;
+                args.push((self.expression()?, ws_after));
             }
         }
         self.expect(TokenKind::RParen)?;
@@ -273,9 +277,25 @@ impl Parser {
                 TokenKind::Le => BinOp::Le,
                 TokenKind::Is => BinOp::Is,
                 TokenKind::In => BinOp::In,
+                TokenKind::Not => {
+                    // 'not in' is a binary comparison operator. Only treat
+                    // 'not' as such when followed by 'in'; otherwise leave it
+                    // for parse_not to handle as a unary operator.
+                    if self.pos + 1 < self.tokens.len()
+                        && self.tokens[self.pos + 1].kind == TokenKind::In
+                    {
+                        BinOp::NotIn
+                    } else {
+                        break;
+                    }
+                }
                 _ => break,
             };
             self.advance();
+            // If we consumed 'not' for 'not in', also consume 'in'
+            if matches!(op, BinOp::NotIn) {
+                self.advance();
+            }
             let op = if op == BinOp::Is && self.peek_kind() == TokenKind::Not {
                 self.advance();
                 BinOp::IsNot
@@ -401,6 +421,7 @@ impl Parser {
                 TokenKind::LBracket => {
                     self.advance();
                     if self.peek_kind() == TokenKind::Colon {
+                        self.advance(); // consume the leading ':'
                         node = self.parse_slice(node, None)?;
                     } else {
                         let index = self.expression()?;
@@ -423,11 +444,17 @@ impl Parser {
     }
 
     fn parse_slice(&mut self, node: Expr, start: Option<Box<Expr>>) -> ParseResult<Expr> {
-        // current token is ':'
-        self.advance();
+        // Current token is the one after the first ':' (consumed by caller).
+        // Supported forms: [start:stop], [start:stop:step], [start::step],
+        // [:stop], [::step], [::-1], etc.
         let mut stop = None;
         let mut step = None;
-        if self.peek_kind() != TokenKind::RBracket {
+        if self.peek_kind() == TokenKind::Colon {
+            self.advance();
+            if self.peek_kind() != TokenKind::RBracket {
+                step = Some(Box::new(self.expression()?));
+            }
+        } else if self.peek_kind() != TokenKind::RBracket {
             stop = Some(Box::new(self.expression()?));
             if self.peek_kind() == TokenKind::Colon {
                 self.advance();
@@ -443,6 +470,95 @@ impl Parser {
             stop,
             step,
         })
+    }
+
+    /// Parse a string token, expanding `${...}` interpolations into string
+    /// concatenations of literal chunks and formatted sub-expressions.
+    fn parse_string_literal(
+        &mut self,
+        text: String,
+        location: crate::diagnostics::Location,
+    ) -> ParseResult<Expr> {
+        if !text.contains("${") {
+            return Ok(Expr::String(text));
+        }
+        let chars: Vec<char> = text.chars().collect();
+        let mut parts: Vec<Expr> = Vec::new();
+        let mut i = 0usize;
+        let mut text_start = 0usize;
+        while i < chars.len() {
+            if chars[i] == '$' && i + 1 < chars.len() && chars[i + 1] == '{' {
+                if i > text_start {
+                    parts.push(Expr::String(chars[text_start..i].iter().collect()));
+                }
+                let mut j = i + 2;
+                let mut depth = 1usize;
+                while j < chars.len() && depth > 0 {
+                    if chars[j] == '{' {
+                        depth += 1;
+                    } else if chars[j] == '}' {
+                        depth -= 1;
+                    }
+                    j += 1;
+                }
+                if depth != 0 {
+                    return Err(Diagnostic::error(
+                        "Unclosed '${}' interpolation".to_string(),
+                        location,
+                    ));
+                }
+                let inner: String = chars[i + 2..j - 1].iter().collect();
+                if inner.trim().is_empty() {
+                    return Err(Diagnostic::error(
+                        "Empty interpolation expression".to_string(),
+                        location,
+                    ));
+                }
+                let mut lexer = crate::lexer::Lexer::new(&inner);
+                let tokens = lexer.tokenize().map_err(|mut d| {
+                    d.location = location;
+                    d
+                })?;
+                let mut sub = Parser::new(tokens);
+                while sub.peek_kind() == TokenKind::Newline {
+                    sub.advance();
+                }
+                let expr = sub.expression()?;
+                while sub.peek_kind() == TokenKind::Newline {
+                    sub.advance();
+                }
+                if sub.peek_kind() != TokenKind::Eof {
+                    return Err(Diagnostic::error(
+                        "Unexpected token in interpolation".to_string(),
+                        location,
+                    ));
+                }
+                parts.push(Expr::Call {
+                    func: Box::new(Expr::Var("string".to_string())),
+                    args: vec![expr],
+                });
+                i = j;
+                text_start = j;
+            } else {
+                i += 1;
+            }
+        }
+        if text_start < chars.len() {
+            parts.push(Expr::String(chars[text_start..].iter().collect()));
+        }
+        let mut iter = parts.into_iter();
+        let mut result = match iter.next() {
+            Some(p) => p,
+            None => return Ok(Expr::String(String::new())),
+        };
+        for part in iter {
+            result = Expr::BinOp {
+                left: Box::new(result),
+                op: BinOp::Add,
+                right: Box::new(part),
+            };
+        }
+        Ok(result)
     }
 
     fn func_statement(&mut self) -> ParseResult<Statement> {
@@ -516,7 +632,7 @@ impl Parser {
     }
 
     fn parse_assign_target(&mut self) -> ParseResult<AssignTarget> {
-        let node = self.parse_primary()?;
+        let node = self.parse_postfix()?;
         match node {
             Expr::Var(name) => Ok(AssignTarget::Var(name)),
             Expr::Index { obj, index } => Ok(AssignTarget::Index { obj, index }),
@@ -773,7 +889,7 @@ impl Parser {
             }
             TokenKind::String(s) => {
                 self.advance();
-                Ok(Expr::String(s))
+                self.parse_string_literal(s, tok.location)
             }
             TokenKind::Bool(v) => {
                 self.advance();
@@ -785,13 +901,16 @@ impl Parser {
             }
             TokenKind::LParen => {
                 self.advance();
+                if self.peek_kind() == TokenKind::RParen {
+                    self.advance();
+                    return Ok(Expr::Tuple(Vec::new()));
+                }
                 let node = self.expression()?;
                 if self.peek_kind() == TokenKind::Comma {
                     let mut elements = vec![node];
                     while self.peek_kind() == TokenKind::Comma {
                         self.advance();
                         if self.peek_kind() == TokenKind::RParen {
-                            elements.push(Expr::None);
                             break;
                         }
                         elements.push(self.expression()?);

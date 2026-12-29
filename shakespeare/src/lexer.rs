@@ -211,7 +211,18 @@ impl Lexer {
                     tokens.push(self.read_number()?);
                 }
                 '-' => {
-                    if self.peek_next().is_some_and(|c| c.is_ascii_digit()) {
+                    // A '-' followed by a digit is a unary negative number only
+                    // at the start of an expression. After a value (digit, ')',
+                    // ']', '}', identifier) it is a binary subtraction operator.
+                    let prev = self.prev_meaningful_char();
+                    let is_unary = match prev {
+                        None => true, // start of input or after newline
+                        Some(c) if c.is_ascii_digit() => false,
+                        Some(c) if c == ')' || c == ']' || c == '}' => false,
+                        Some(c) if c.is_ascii_alphabetic() => false,
+                        _ => true, // after operator, (, comma, '=', etc.
+                    };
+                    if is_unary && self.peek_next().is_some_and(|c| c.is_ascii_digit()) {
                         tokens.push(self.read_negative_number()?);
                     } else {
                         self.advance();
@@ -381,6 +392,24 @@ impl Lexer {
             n += 1;
         }
         n
+    }
+
+    /// Look back past whitespace for the previous meaningful character.
+    /// A newline acts as an expression boundary: if one is encountered while
+    /// looking back, this returns None (start of a new expression).
+    fn prev_meaningful_char(&self) -> Option<char> {
+        let mut i = self.pos;
+        while i > 0 {
+            i -= 1;
+            let c = self.chars[i];
+            if c == '\n' {
+                return None; // newline boundary: new expression starts here
+            }
+            if c != ' ' && c != '\t' && c != '\r' {
+                return Some(c);
+            }
+        }
+        None
     }
 
     fn err<T>(&self, message: impl Into<String>, line: usize, col: usize) -> LexResult<T> {
